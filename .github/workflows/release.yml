@@ -1,9 +1,12 @@
 name: Release Image
 
+# main builds use the commit SHA and releases use the Git tag.
 on:
   release:
     types:
       - created
+  push:
+    branches: [main]
   workflow_dispatch:
 
 env:
@@ -11,8 +14,14 @@ env:
   REGISTRY: public.ecr.aws/b2h7a5c4/chaintable
   IMAGE: metis-writer
   IMAGE_DAO: metis-dao-writer
+  # Trusted only for main and release tags.
+  AWS_ROLE_ARN: arn:aws:iam::294354037686:role/chaintable-mvm-x-ecr-public-publish
+
 jobs:
   build-image:
+    if: |
+      (github.event_name == 'release' && startsWith(github.ref, 'refs/tags/v')) ||
+      ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main')
     strategy:
       fail-fast: false
       matrix:
@@ -45,7 +54,7 @@ jobs:
       - name: Configure AWS credentials
         uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4.3.1
         with:
-          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          role-to-assume: ${{ env.AWS_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
 
       - name: Login to Amazon ECR
@@ -56,7 +65,12 @@ jobs:
 
       - name: Set env
         run: |
-          echo "REVISION=${GITHUB_REF#refs/*/}" >> $GITHUB_ENV
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            REVISION=${GITHUB_REF#refs/tags/}
+          else
+            REVISION=$(git rev-parse --short=8 HEAD)
+          fi
+          echo "REVISION=$REVISION" >> $GITHUB_ENV
 
       - name: Set up Buildx
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
@@ -93,12 +107,17 @@ jobs:
 
       - name: Set env
         run: |
-          echo "REVISION=${GITHUB_REF#refs/*/}" >> $GITHUB_ENV
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            REVISION=${GITHUB_REF#refs/tags/}
+          else
+            REVISION=$(git rev-parse --short=8 HEAD)
+          fi
+          echo "REVISION=$REVISION" >> $GITHUB_ENV
 
       - name: Configure AWS credentials
         uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4.3.1
         with:
-          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          role-to-assume: ${{ env.AWS_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
 
       - name: Login to Amazon ECR
@@ -112,5 +131,6 @@ jobs:
 
       - name: Merge manifest
         run: |
-          docker buildx imagetools create --tag ${REGISTRY}/${IMAGE}:${REVISION} --tag ${REGISTRY}/${IMAGE}:latest ${REGISTRY}/${IMAGE}:amd64-${REVISION} ${REGISTRY}/${IMAGE}:arm64-${REVISION}
-          docker buildx imagetools create --tag ${REGISTRY}/${IMAGE_DAO}:${REVISION} --tag ${REGISTRY}/${IMAGE_DAO}:latest ${REGISTRY}/${IMAGE_DAO}:amd64-${REVISION} ${REGISTRY}/${IMAGE_DAO}:arm64-${REVISION}
+          LATEST=$([[ "$GITHUB_EVENT_NAME" == release ]] && echo 1 || true)
+          docker buildx imagetools create --tag ${REGISTRY}/${IMAGE}:${REVISION} ${LATEST:+--tag ${REGISTRY}/${IMAGE}:latest} ${REGISTRY}/${IMAGE}:amd64-${REVISION} ${REGISTRY}/${IMAGE}:arm64-${REVISION}
+          docker buildx imagetools create --tag ${REGISTRY}/${IMAGE_DAO}:${REVISION} ${LATEST:+--tag ${REGISTRY}/${IMAGE_DAO}:latest} ${REGISTRY}/${IMAGE_DAO}:amd64-${REVISION} ${REGISTRY}/${IMAGE_DAO}:arm64-${REVISION}

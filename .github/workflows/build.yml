@@ -1,16 +1,12 @@
 name: Build Image
 
+# PR builds only. Images are published by release.yml from main and release tags.
 on:
-  push:
-    branches:
-      - 'main'
   pull_request:
     branches:
       - 'main'
-  workflow_dispatch:
 
 env:
-  AWS_REGION: us-east-1
   REGISTRY: public.ecr.aws/b2h7a5c4/chaintable
   IMAGE: metis-writer
   IMAGE_DAO: metis-dao-writer
@@ -27,7 +23,6 @@ jobs:
     runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
-      id-token: write
 
     steps:
       - name: Free disk space
@@ -45,18 +40,6 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha }}
 
-      - name: Configure AWS credentials
-        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4.3.1
-        with:
-          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
-          aws-region: ${{ env.AWS_REGION }}
-
-      - name: Login to Amazon ECR
-        id: login-ecr
-        uses: aws-actions/amazon-ecr-login@7290e214a610b32bc0eef81748948b6d466a8783 # v2.2.0
-        with:
-          registry-type: public
-
       - name: Set env
         run: |
           echo "REVISION=${GITHUB_SHA::8}" >> $GITHUB_ENV
@@ -64,56 +47,21 @@ jobs:
       - name: Set up Buildx
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
 
-      - name: Build geth image and push to ECR
+      - name: Build geth image
         uses:  docker/build-push-action@ca052bb54ab0790a636c9b5f226502c73d547a25 # v5.4.0
         with:
           file: ops/docker/Dockerfile.geth.debank
           context: .
-          push: true
+          push: false
           tags: ${{ env.REGISTRY }}/${{ env.IMAGE }}:${{ matrix.arch }}-${{ env.REVISION }}
           provenance: false
 
-      - name: Build dao image and push to ECR
+      - name: Build dao image
         uses:  docker/build-push-action@ca052bb54ab0790a636c9b5f226502c73d547a25 # v5.4.0
         with:
           file: ops/docker/Dockerfile.data-transport-layer
           context: .
-          push: true
+          push: false
           tags: ${{ env.REGISTRY }}/${{ env.IMAGE_DAO }}:${{ matrix.arch }}-${{ env.REVISION }}
           provenance: false
 
-  merge-docker-manifest:
-    runs-on: ubuntu-latest
-    needs: build-image
-    permissions:
-      contents: read
-      id-token: write
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@0717577d45739eb3c851188b29f50ed6c0b2194e # v2.8.0
-        with:
-          ref: ${{ github.event.pull_request.head.sha }}
-
-      - name: Set env
-        run: |
-          echo "REVISION=${GITHUB_SHA::8}" >> $GITHUB_ENV
-
-      - name: Configure AWS credentials
-        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4.3.1
-        with:
-          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
-          aws-region: ${{ env.AWS_REGION }}
-
-      - name: Login to Amazon ECR
-        id: login-ecr
-        uses: aws-actions/amazon-ecr-login@7290e214a610b32bc0eef81748948b6d466a8783 # v2.2.0
-        with:
-          registry-type: public
-
-      - name: Set up Buildx
-        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
-
-      - name: Merge manifest
-        run: |
-          docker buildx imagetools create --tag ${REGISTRY}/${IMAGE}:${REVISION} ${REGISTRY}/${IMAGE}:amd64-${REVISION} ${REGISTRY}/${IMAGE}:arm64-${REVISION}
-          docker buildx imagetools create --tag ${REGISTRY}/${IMAGE_DAO}:${REVISION} ${REGISTRY}/${IMAGE_DAO}:amd64-${REVISION} ${REGISTRY}/${IMAGE_DAO}:arm64-${REVISION}
