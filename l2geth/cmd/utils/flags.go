@@ -44,7 +44,6 @@ import (
 	"github.com/MetisProtocol/mvm/l2geth/consensus/ethash"
 	"github.com/MetisProtocol/mvm/l2geth/core"
 	"github.com/MetisProtocol/mvm/l2geth/core/vm"
-	"github.com/MetisProtocol/mvm/l2geth/crypto"
 	"github.com/MetisProtocol/mvm/l2geth/eth"
 	"github.com/MetisProtocol/mvm/l2geth/eth/downloader"
 	"github.com/MetisProtocol/mvm/l2geth/eth/gasprice"
@@ -66,6 +65,7 @@ import (
 	"github.com/MetisProtocol/mvm/l2geth/rollup"
 	"github.com/MetisProtocol/mvm/l2geth/rpc"
 	whisper "github.com/MetisProtocol/mvm/l2geth/whisper/whisperv6"
+	"github.com/ethereum/go-ethereum/crypto"
 )
 
 var (
@@ -733,6 +733,10 @@ var (
 	DiscoveryV5Flag = cli.BoolFlag{
 		Name:  "v5disc",
 		Usage: "Enables the experimental RLPx V5 (Topic Discovery) mechanism",
+	}
+	BlockPeerWhitelistFlag = cli.StringFlag{
+		Name:  "p2p.whitelist",
+		Usage: "JSON file of allowed block sources by network ID (does not restrict connections or outgoing data)",
 	}
 	NetrestrictFlag = cli.StringFlag{
 		Name:  "netrestrict",
@@ -1758,6 +1762,9 @@ func SetEthConfig(ctx *cli.Context, stack *node.Node, cfg *eth.Config) {
 	setEthash(ctx, cfg)
 	setMiner(ctx, &cfg.Miner)
 	setWhitelist(ctx, cfg)
+	if ctx.GlobalIsSet(BlockPeerWhitelistFlag.Name) {
+		cfg.BlockPeerWhitelistFile = ctx.GlobalString(BlockPeerWhitelistFlag.Name)
+	}
 	setLes(ctx, cfg)
 	setEth1(ctx, &cfg.Rollup)
 	setRollup(ctx, &cfg.Rollup)

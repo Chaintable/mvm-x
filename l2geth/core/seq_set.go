@@ -9,10 +9,12 @@ import (
 	"github.com/MetisProtocol/mvm/l2geth/common"
 	"github.com/MetisProtocol/mvm/l2geth/core/state"
 	"github.com/MetisProtocol/mvm/l2geth/core/types"
-	"github.com/MetisProtocol/mvm/l2geth/crypto"
+	"github.com/ethereum/go-ethereum/crypto"
 )
 
 const (
+	// MetisSequencerSet.mpcAddress precedes epochs (103) and currentEpochId (104).
+	seqsetMPCSlot         = 102
 	seqsetRecommitMethod  = ("2c91c679")               // RecommitEpoch is a paid mutator transaction binding the contract method 0x2c91c679, when input data does not has prefix 0x
 	seqsetRecommitDataLen = 4 + 32 + 32 + 32 + 32 + 32 // uint256 oldEpochId,uint256 newEpochId, uint256 startBlock,uint256 endBlock, address newSigner
 )
@@ -40,6 +42,10 @@ func DecodeReCommitData(data []byte) (bool, common.Address, *big.Int, *big.Int) 
 }
 
 func RecoverSeqAddress(tx *types.Transaction) (common.Address, error) {
+	return recoverSeqAddress(tx, false)
+}
+
+func recoverSeqAddress(tx *types.Transaction, strict bool) (common.Address, error) {
 	// enqueue tx no sign
 	if tx.QueueOrigin() == types.QueueOriginL1ToL2 {
 		return common.Address{}, errors.New("enqueue seq sign is null")
@@ -49,6 +55,13 @@ func RecoverSeqAddress(tx *types.Transaction) (common.Address, error) {
 		return common.Address{}, errors.New("seq sign is null")
 	}
 
+	if seqSign.S == nil || seqSign.V == nil || seqSign.R.BitLen() > 256 || seqSign.S.BitLen() > 256 {
+		return common.Address{}, errors.New("invalid sequencer signature")
+	}
+	// Legacy recovery truncated V to a byte. Validate before narrowing it.
+	if strict && (!seqSign.V.IsUint64() || seqSign.V.Uint64() > 1 || seqSign.R.Sign() < 0 || seqSign.S.Sign() < 0) {
+		return common.Address{}, errors.New("invalid sequencer signature")
+	}
 	var signBytes []byte
 	signBytes = append(signBytes, seqSign.R.FillBytes(make([]byte, 32))...)
 	signBytes = append(signBytes, seqSign.S.FillBytes(make([]byte, 32))...)
@@ -61,6 +74,58 @@ func RecoverSeqAddress(tx *types.Transaction) (common.Address, error) {
 	return crypto.PubkeyToAddress(*signer), nil
 }
 
+// RecoverBlockSequencer verifies that every non-enqueue transaction is
+// signed by the same sequencer. Enqueue-only blocks have no signer.
+func RecoverBlockSequencer(txs types.Transactions) (*common.Address, error) {
+	if len(txs) == 0 {
+		return nil, ErrEmptyBlock
+	}
+	var signer *common.Address
+	for i, tx := range txs {
+		if tx.QueueOrigin() == types.QueueOriginL1ToL2 {
+			continue
+		}
+		addr, err := recoverSeqAddress(tx, true)
+		if err != nil {
+			return nil, fmt.Errorf("transaction %d: %w", i, err)
+		}
+		if signer == nil {
+			signer = &addr
+		} else if *signer != addr {
+			return nil, fmt.Errorf("transaction %d: %w", i, ErrIncorrectSequencer)
+		}
+	}
+	return signer, nil
+}
+
+// StandaloneRecommit returns the incoming signer only for a single
+// non-enqueue call to the configured SeqSet contract.
+func StandaloneRecommit(txs types.Transactions, seqset common.Address) (common.Address, bool) {
+	if len(txs) != 1 || txs[0].QueueOrigin() == types.QueueOriginL1ToL2 || seqset == (common.Address{}) {
+		return common.Address{}, false
+	}
+	if to := txs[0].To(); to == nil || *to != seqset {
+		return common.Address{}, false
+	}
+	ok, incoming, _, _ := DecodeReCommitData(txs[0].Data())
+	return incoming, ok
+}
+
+// ValidateRecommitSender checks the transaction signature against the MPC
+// authorized by the parent state, independently of the sequencer signature.
+func (bc *BlockChain) ValidateRecommitSender(parentState *state.StateDB, tx *types.Transaction) error {
+	word := parentState.GetState(bc.Config().MetisSeqSetContract(), common.BigToHash(big.NewInt(seqsetMPCSlot)))
+	if err := parentState.Error(); err != nil {
+		return fmt.Errorf("read SeqSet MPC: %w", err)
+	}
+	mpc := common.BytesToAddress(word.Bytes())
+	sender, err := types.Sender(types.NewEIP155Signer(bc.Config().ChainID), tx)
+	if err != nil || mpc == (common.Address{}) || sender != mpc {
+		return ErrInvalidRecommitSender
+	}
+	return nil
+}
+
 func processSeqSetBlock(bc *BlockChain, statedb *state.StateDB, block *types.Block, parent *types.Header) error {
 	currentBN := new(big.Int).Add(big.NewInt(1), parent.Number)
 	if !bc.Config().IsSeqSetPeerEnabled(currentBN) {
@@ -68,43 +133,48 @@ func processSeqSetBlock(bc *BlockChain, statedb *state.StateDB, block *types.Blo
 	}
 	// check seqset
 	seqsetAddr := bc.Config().MetisSeqSetContract()
-	if seqsetAddr.IsZero() {
+	if seqsetAddr == (common.Address{}) {
 		return ErrNoSeqSetAddress
 	}
 
-	// recommit and l1 not validate
-	if len(block.Transactions()) == 1 {
-		currentTx := block.Transactions()[0]
-		if currentTx.QueueOrigin() == types.QueueOriginL1ToL2 {
-			return nil
+	txs := block.Transactions()
+	if len(txs) == 0 {
+		return ErrEmptyBlock
+	}
+	if len(txs) == 1 && txs[0].QueueOrigin() == types.QueueOriginL1ToL2 {
+		return nil
+	}
+	var recoverSigner common.Address
+	rollupValidationEnabled := bc.Config().IsRollupTxValidationEnabled(currentBN.Uint64())
+	if rollupValidationEnabled {
+		signer, err := RecoverBlockSequencer(txs)
+		if err != nil || signer == nil {
+			return err
 		}
-		// check recommit method
-		to := currentTx.To()
-		if to != nil && *to == seqsetAddr {
-			// decode tx data
-			isRecommit, newSequencer, _, _ := DecodeReCommitData(currentTx.Data())
-			recoverSigner, err := RecoverSeqAddress(currentTx)
-			if err != nil {
+		recoverSigner = *signer
+	} else {
+		var err error
+		recoverSigner, err = RecoverSeqAddress(txs[0])
+		if err != nil {
+			return err
+		}
+	}
+
+	if incoming, ok := StandaloneRecommit(txs, seqsetAddr); ok {
+		if rollupValidationEnabled {
+			if err := bc.ValidateRecommitSender(statedb, txs[0]); err != nil {
 				return err
 			}
-			if isRecommit {
-				if newSequencer != recoverSigner {
-					return ErrIncorrectSequencer
-				}
-				return nil
-			}
 		}
+		if incoming != recoverSigner {
+			return ErrIncorrectSequencer
+		}
+		return nil
 	}
 
 	// get currentEpochId, slot index is 104
 	currentEpochIdSlot := big.NewInt(104)
 	currentEpochId := statedb.GetState(seqsetAddr, common.BytesToHash(currentEpochIdSlot.Bytes())).Big()
-
-	// check first tx is enough
-	recoverSigner, err := RecoverSeqAddress(block.Transactions()[0])
-	if err != nil {
-		return err
-	}
 
 	// get epoch, base slot index is 103
 	for i, m := currentEpochId.Int64(), 15; i >= 0 && m > 0; {

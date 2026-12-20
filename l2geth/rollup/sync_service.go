@@ -15,11 +15,12 @@ import (
 	"github.com/MetisProtocol/mvm/l2geth/common"
 	"github.com/MetisProtocol/mvm/l2geth/core"
 	"github.com/MetisProtocol/mvm/l2geth/core/state"
-	"github.com/MetisProtocol/mvm/l2geth/crypto"
 	"github.com/MetisProtocol/mvm/l2geth/ethclient"
 	"github.com/MetisProtocol/mvm/l2geth/ethdb"
 	"github.com/MetisProtocol/mvm/l2geth/event"
 	"github.com/MetisProtocol/mvm/l2geth/log"
+	"github.com/MetisProtocol/mvm/l2geth/params"
+	"github.com/ethereum/go-ethereum/crypto"
 
 	"github.com/MetisProtocol/mvm/l2geth/core/rawdb"
 	"github.com/MetisProtocol/mvm/l2geth/core/types"
@@ -972,10 +973,93 @@ func (s *SyncService) SetLatestBatchIndex(index *uint64) {
 	}
 }
 
+func (s *SyncService) verifyBlockSequencer(config *params.ChainConfig, block *types.Block) error {
+	height := block.NumberU64()
+	txs := block.Transactions()
+	if len(txs) == 0 {
+		return core.ErrEmptyBlock
+	}
+	tx := txs[0]
+	lookup := tx
+	var signer *common.Address
+	if config.IsRollupTxValidationEnabled(height) {
+		// Imported transactions must already be signed, even on a sequencer node.
+		var err error
+		signer, err = core.RecoverBlockSequencer(txs)
+		if err != nil {
+			return err
+		}
+		for _, candidate := range txs {
+			if candidate.QueueOrigin() != types.QueueOriginL1ToL2 {
+				tx = candidate
+				break
+			}
+		}
+		lookup = tx
+		// Only a standalone recommit may select the incoming sequencer.
+		// A nil transaction requests the ordinary epoch signer.
+		if to := tx.To(); signer != nil && to != nil && *to == config.MetisSeqSetContract() {
+			if recommit, incoming, start, _ := core.DecodeReCommitData(tx.Data()); recommit {
+				if len(txs) == 1 {
+					return s.verifyRecommit(tx, height, *signer, incoming, start)
+				}
+				lookup = nil
+			}
+		}
+	}
+	expected, err := s.GetTxSequencer(lookup, height)
+	if err != nil {
+		return err
+	}
+	if signer != nil {
+		if *signer != expected {
+			return core.ErrIncorrectSequencer
+		}
+		if seqModel, enabled := s.GetSeqAndMpcStatus(); !seqModel || !enabled {
+			return nil
+		}
+	}
+	// Preserve local sequencer and pre-respan checks, including enqueue-only blocks.
+	_, err = s.makeOrVerifySequencerSign(tx, height, expected)
+	return err
+}
+
+// DTL block headers lack a parent hash. applyBlock only imports the next
+// height, so resolve the canonical parent locally instead of querying latest.
+func (s *SyncService) verifyRecommit(tx *types.Transaction, height uint64, signer, incoming common.Address, start *big.Int) error {
+	parent := s.bc.GetHeaderByNumber(height - 1)
+	if parent == nil {
+		return fmt.Errorf("missing parent for recommit at block %d", height)
+	}
+	parentState, err := s.bc.StateAt(parent.Root)
+	if err != nil {
+		return fmt.Errorf("load recommit parent state: %w", err)
+	}
+	if err := s.bc.ValidateRecommitSender(parentState, tx); err != nil {
+		return err
+	}
+	if signer != incoming {
+		return core.ErrIncorrectSequencer
+	}
+	if seqModel, enabled := s.GetSeqAndMpcStatus(); seqModel && enabled {
+		if !s.IsSelfSeqAddress(incoming) {
+			return errors.New("current sequencer incorrect")
+		}
+		if height >= s.seqAdapter.GetSeqValidHeight() && s.seqAdapter.IsNotNextRespanSequencer(s.SeqAddress, height) {
+			return errors.New("pre-respan to other sequencer")
+		}
+	}
+	s.seqAdapter.CacheRespanStart(start)
+	return nil
+}
+
 // applyBlock is a higher level API for applying a block
 func (s *SyncService) applyBlock(block *types.Block) error {
-	if block == nil || len(block.Transactions()) == 0 {
+	if block == nil {
 		return nil
+	}
+	if len(block.Transactions()) == 0 {
+		return core.ErrEmptyBlock
 	}
 	s.applyLock.Lock()
 	defer s.applyLock.Unlock()
@@ -1004,15 +1088,12 @@ func (s *SyncService) applyBlock(block *types.Block) error {
 		return nil
 	}
 
-	// verify sequencer sign of txs[0]blockNumber := s.bc.CurrentBlock().NumberU64()
-	tx := txs[0]
-	expectSeq, err := s.GetTxSequencer(tx, block.NumberU64())
-	if err != nil {
-		log.Error("GetTxSequencer err ", "err", err)
-		return err
+	if s.bc.Config().IsRollupTxValidationEnabled(block.NumberU64()) {
+		if err := ValidateEnqueues(txs, s.client, true); err != nil {
+			return err
+		}
 	}
-	_, err = s.makeOrVerifySequencerSign(tx, block.NumberU64(), expectSeq)
-	if err != nil {
+	if err := s.verifyBlockSequencer(s.bc.Config(), block); err != nil {
 		return err
 	}
 
@@ -1123,7 +1204,7 @@ func (s *SyncService) applyHistoricalTransaction(tx *types.Transaction, fromLoca
 	// Handle the off by one
 	block := s.bc.GetBlockByNumber(*index + 1)
 	if block == nil {
-		return fmt.Errorf("Block %d is not found", *index+1, "fromLocal", fromLocal)
+		return fmt.Errorf("Block %d is not found (fromLocal: %t)", *index+1, fromLocal)
 	}
 	if rcfg.DeSeqBlock > 0 && *index+1 >= rcfg.DeSeqBlock {
 		return nil
@@ -2001,7 +2082,7 @@ func (s *SyncService) syncQueueTransactionRange(start, end uint64) error {
 	log.Info("Syncing enqueue transactions range", "start", start, "end", end)
 	for i := start; i <= end; i++ {
 		// NOTE, andromeda queue
-		if rcfg.ChainID == 1088 && (i == 20397 || i == 37446) {
+		if s.bc.Config().IsMetisMainnet() && (i == 20397 || i == 37446) {
 			continue
 		}
 		tx, err := s.client.GetEnqueue(i)

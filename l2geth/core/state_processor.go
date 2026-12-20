@@ -24,11 +24,11 @@ import (
 	"github.com/MetisProtocol/mvm/l2geth/core/state"
 	"github.com/MetisProtocol/mvm/l2geth/core/types"
 	"github.com/MetisProtocol/mvm/l2geth/core/vm"
-	"github.com/MetisProtocol/mvm/l2geth/crypto"
 	"github.com/MetisProtocol/mvm/l2geth/log"
 	"github.com/MetisProtocol/mvm/l2geth/params"
 	"github.com/MetisProtocol/mvm/l2geth/rollup/fees"
 	"github.com/MetisProtocol/mvm/l2geth/rollup/rcfg"
+	"github.com/ethereum/go-ethereum/crypto"
 )
 
 // StateProcessor is a basic Processor, which takes care of transitioning
@@ -81,6 +81,9 @@ func (p *StateProcessor) Process(block *types.Block, statedb *state.StateDB, cfg
 	// Mutate the block and state according to any hard-fork specs
 	if p.config.DAOForkSupport && p.config.DAOForkBlock != nil && p.config.DAOForkBlock.Cmp(block.Number()) == 0 {
 		misc.ApplyDAOHardFork(statedb)
+	}
+	if err := statedb.ApplyMetisBalanceReset(p.config, header.Number); err != nil {
+		return nil, nil, 0, err
 	}
 	// Iterate over and process the individual transactions
 	for i, tx := range block.Transactions() {

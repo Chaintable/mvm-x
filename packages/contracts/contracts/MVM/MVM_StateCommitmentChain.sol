@@ -2,6 +2,7 @@
 pragma solidity ^0.8.9;
 
 /* Library Imports */
+import "../L1/dispute/interfaces/IDisputeGameFactory.sol";
 import "../L1/dispute/interfaces/IFaultDisputeGame.sol";
 import "contracts/L1/dispute/lib/Types.sol";
 import "contracts/L1/dispute/lib/Errors.sol";
@@ -11,7 +12,7 @@ import { IMVMStateCommitmentChain } from "../L1/rollup/IMVMStateCommitmentChain.
 
 /* Interface Imports */
 import { IStateCommitmentChain } from "../L1/rollup/IStateCommitmentChain.sol";
-// import { ICanonicalTransactionChain } from "../L1/rollup/ICanonicalTransactionChain.sol";
+import { iMVM_ProposerRegistry } from "./iMVM_ProposerRegistry.sol";
 import { Lib_AddressResolver } from "../libraries/resolver/Lib_AddressResolver.sol";
 import { Lib_MerkleTree } from "../libraries/utils/Lib_MerkleTree.sol";
 import { Lib_OVMCodec } from "../libraries/codec/Lib_OVMCodec.sol";
@@ -37,7 +38,8 @@ contract MVM_StateCommitmentChain is IMVMStateCommitmentChain, Lib_AddressResolv
 
     uint256 public DEFAULT_CHAINID = 1088;
 
-    string constant public DISPUTE_GAME_FACTORY_NAME = "DisputeGameFactory";
+    string public constant DISPUTE_GAME_FACTORY_NAME = "DisputeGameFactory";
+    string public constant MVM_PROPOSER_REGISTRY_NAME = "MVM_ProposerRegistry";
 
     /*****************
      * Public States *
@@ -51,6 +53,8 @@ contract MVM_StateCommitmentChain is IMVMStateCommitmentChain, Lib_AddressResolv
     // key: state batch hash
     // value: whether the batch is disputed
     mapping(bytes32 => bool) public disputedBatches;
+
+    uint256 public earliestDisputedBlockNumber;
 
     /***************
      * Constructor *
@@ -80,13 +84,22 @@ contract MVM_StateCommitmentChain is IMVMStateCommitmentChain, Lib_AddressResolv
     /**
      * @inheritdoc IMVMStateCommitmentChain
      */
-    function findEarliestDisputableBatch(uint256 _chainId) public view returns (BatchInfo memory _lastFinalized, BatchInfo memory _earliestDisputable) {
+    function findEarliestDisputableBatch(
+        uint256 _chainId
+    ) public view returns (BatchInfo memory _lastFinalized, BatchInfo memory _earliestDisputable) {
         uint256 earliestDisputableTime = block.timestamp - FRAUD_PROOF_WINDOW;
-        (uint256 batchIndex, bytes32 batchHeaderHash, uint256 lastL2BlockNumberInBatch) = _findBatchWithinTimeWindow(_chainId, earliestDisputableTime);
+        (
+            uint256 batchIndex,
+            bytes32 batchHeaderHash,
+            uint256 lastL2BlockNumberInBatch
+        ) = _findBatchWithinTimeWindow(_chainId, earliestDisputableTime);
         _earliestDisputable = BatchInfo({
             batchHeaderHash: batchHeaderHash,
             lastL2BlockNumber: lastL2BlockNumberInBatch
         });
+        if (batchIndex == 0) {
+            revert NoFinalizedBatchFound();
+        }
         bytes32 lastFinalizedBatchHeaderHash = batches().getByChainId(_chainId, batchIndex - 1);
         _lastFinalized = BatchInfo({
             batchHeaderHash: lastFinalizedBatchHeaderHash,
@@ -126,12 +139,20 @@ contract MVM_StateCommitmentChain is IMVMStateCommitmentChain, Lib_AddressResolv
     /**
      * @inheritdoc IMVMStateCommitmentChain
      */
-    function appendStateBatch(bytes32[] memory _batch, uint256 _shouldStartAtElement, bytes32 _lastBatchBlockHash, uint256 _lastBatchBlockNumber) external {
-        //require (1==0, "don't use");
-        string memory proposer = string(
-            abi.encodePacked(Lib_Uint.uint2str(DEFAULT_CHAINID), "_MVM_Proposer")
+    function appendStateBatch(
+        bytes32[] memory _batch,
+        uint256 _shouldStartAtElement,
+        bytes32 _lastBatchBlockHash,
+        uint256 _lastBatchBlockNumber
+    ) external {
+        appendStateBatchByChainId(
+            DEFAULT_CHAINID,
+            _batch,
+            _shouldStartAtElement,
+            "1088_MVM_Proposer",
+            _lastBatchBlockHash,
+            _lastBatchBlockNumber
         );
-        appendStateBatchByChainId(DEFAULT_CHAINID, _batch, _shouldStartAtElement, proposer, _lastBatchBlockHash, _lastBatchBlockNumber);
     }
 
     /**
@@ -155,11 +176,9 @@ contract MVM_StateCommitmentChain is IMVMStateCommitmentChain, Lib_AddressResolv
     /**
      * @inheritdoc IMVMStateCommitmentChain
      */
-    function insideFraudProofWindow(Lib_OVMCodec.ChainBatchHeader memory _batchHeader)
-        public
-        view
-        returns (bool _inside)
-    {
+    function insideFraudProofWindow(
+        Lib_OVMCodec.ChainBatchHeader memory _batchHeader
+    ) public view returns (bool _inside) {
         (uint256 timestamp, , , ) = _decodeExtraData(_batchHeader.extraData);
 
         require(timestamp != 0, "Batch header timestamp cannot be zero");
@@ -179,15 +198,96 @@ contract MVM_StateCommitmentChain is IMVMStateCommitmentChain, Lib_AddressResolv
         return disputedBatches[stateHeaderHash];
     }
 
-    function saveDisputedBatch(bytes32 stateHeaderHash) public {
+    /**
+     * @inheritdoc IMVMStateCommitmentChain
+     */
+    function checkBatchBlock(
+        uint256 _chainId,
+        uint256 _batchIndex,
+        uint256 _l2BlockNumber
+    ) public view returns (bytes32) {
+        // Get the batch header hash for the provided index
+        bytes32 stateHeaderHash = batches().getByChainId(_chainId, _batchIndex);
+        require(stateHeaderHash != bytes32(0), "batch not found");
+
+        // Get the batch start/end L2 block number
+        // @notice _batchIndex must be greater than 0, otherwise we cannot find the previous batch header hash
+        bytes32 prevBatchHeaderHash = batches().getByChainId(_chainId, _batchIndex - 1);
+        uint256 batchBlockNumberStart = batchLastL2BlockNumbers[prevBatchHeaderHash] + 1;
+        require(batchBlockNumberStart > 1, "Batch start block number must be greater than 1");
+        uint256 batchBlockNumberEnd = batchLastL2BlockNumbers[stateHeaderHash];
+        require(
+            _l2BlockNumber >= batchBlockNumberStart && _l2BlockNumber <= batchBlockNumberEnd,
+            "L2 block number not in batch range"
+        );
+
+        return stateHeaderHash;
+    }
+
+    /**
+     * @inheritdoc IMVMStateCommitmentChain
+     */
+    function saveDisputedBatchTimeout(
+        uint256 _chainId,
+        uint256 _l2BlockNumber,
+        uint256 _batchIndex
+    ) public {
+        // Grab the game and game data.
+        address factory = resolve(DISPUTE_GAME_FACTORY_NAME);
+        require(factory == msg.sender, "factory only");
+
+        // Validate that the provided batch index is correct
+        // We need to find what the earliest disputable batch would be NOW (at timeout)
+        // This simulates what the game initialization would have done
+        uint256 earliestDisputableTime = block.timestamp - FRAUD_PROOF_WINDOW;
+        (uint256 earliestBatchIndex, , ) = _findBatchWithinTimeWindow(
+            _chainId,
+            earliestDisputableTime
+        );
+
+        require(_batchIndex >= earliestBatchIndex, "invalid batch index");
+
+        // Get the batch header hash for the provided index
+        bytes32 stateHeaderHash = batches().getByChainId(_chainId, _batchIndex);
+        require(stateHeaderHash != bytes32(0), "batch not found");
+
+        // Check if this batch is already disputed
+        if (disputedBatches[stateHeaderHash]) revert ClaimAlreadyResolved();
+
+        // Get the batch start/end L2 block number
+        bytes32 prevBatchHeaderHash = batches().getByChainId(_chainId, _batchIndex - 1);
+        uint256 batchBlockNumberStart = batchLastL2BlockNumbers[prevBatchHeaderHash] + 1;
+        require(batchBlockNumberStart > 1, "Batch start block number must be greater than 1");
+        uint256 batchBlockNumberEnd = batchLastL2BlockNumbers[stateHeaderHash];
+
+        // CRITICAL: Validate that L2 block number falls within the batch range
+        require(
+            _l2BlockNumber >= batchBlockNumberStart && _l2BlockNumber <= batchBlockNumberEnd,
+            "L2 block number not in batch range"
+        );
+
+        disputedBatches[stateHeaderHash] = true;
+        if (earliestDisputedBlockNumber == 0 || _l2BlockNumber < earliestDisputedBlockNumber) {
+            earliestDisputedBlockNumber = _l2BlockNumber;
+        }
+
+        // Emit an event for tracking
+        emit BatchDisputedOnTimeout(_chainId, _batchIndex, stateHeaderHash);
+    }
+
+    /**
+     * @inheritdoc IMVMStateCommitmentChain
+     */
+    function saveDisputedBatch(bytes32 stateHeaderHash, uint256 _blockNumber) public {
         // Grab the game and game data.
         IFaultDisputeGame game = IFaultDisputeGame(msg.sender);
         (GameType gameType, Claim rootClaim, bytes memory extraData) = game.gameData();
 
         // Grab the verified address of the game based on the game data.
         // slither-disable-next-line unused-return
-        (IDisputeGame factoryRegisteredGame,) =
-                            IDisputeGameFactory(resolve(DISPUTE_GAME_FACTORY_NAME)).games({ _gameType: gameType, _rootClaim: rootClaim, _extraData: extraData });
+        (IDisputeGame factoryRegisteredGame, ) = IDisputeGameFactory(
+            resolve(DISPUTE_GAME_FACTORY_NAME)
+        ).games({ _gameType: gameType, _rootClaim: rootClaim, _extraData: extraData });
 
         // Must be a valid game.
         if (address(factoryRegisteredGame) != address(game)) revert UnregisteredGame();
@@ -197,6 +297,9 @@ contract MVM_StateCommitmentChain is IMVMStateCommitmentChain, Lib_AddressResolv
         // We only record the disputed batch if the challenger wins.
         if (game.status() == GameStatus.CHALLENGER_WINS) {
             disputedBatches[stateHeaderHash] = true;
+            if (earliestDisputedBlockNumber == 0 || _blockNumber < earliestDisputedBlockNumber) {
+                earliestDisputedBlockNumber = _blockNumber;
+            }
         }
     }
 
@@ -204,7 +307,9 @@ contract MVM_StateCommitmentChain is IMVMStateCommitmentChain, Lib_AddressResolv
      * Internal Functions *
      **********************/
 
-    function _decodeExtraData(bytes memory _extraData) internal pure returns (uint256, address, bytes32, uint256) {
+    function _decodeExtraData(
+        bytes memory _extraData
+    ) internal pure returns (uint256, address, bytes32, uint256) {
         uint256 timestamp;
         address sequencer;
         bytes32 lastBlockHash;
@@ -212,14 +317,20 @@ contract MVM_StateCommitmentChain is IMVMStateCommitmentChain, Lib_AddressResolv
         if (_extraData.length == 0x40) {
             (timestamp, sequencer) = abi.decode(_extraData, (uint256, address));
         } else if (_extraData.length == 0x80) {
-            (timestamp, sequencer, lastBlockHash, lastBlockNumber) = abi.decode(_extraData, (uint256, address, bytes32, uint256));
+            (timestamp, sequencer, lastBlockHash, lastBlockNumber) = abi.decode(
+                _extraData,
+                (uint256, address, bytes32, uint256)
+            );
         } else {
             revert("Invalid extra data length");
         }
         return (timestamp, sequencer, lastBlockHash, lastBlockNumber);
     }
 
-    function _findBatchWithinTimeWindow(uint256 _chainId, uint256 earliestTime) internal view returns (uint256, bytes32, uint256) {
+    function _findBatchWithinTimeWindow(
+        uint256 _chainId,
+        uint256 earliestTime
+    ) internal view returns (uint256, bytes32, uint256) {
         bytes16[] storage batchTimesOfChain = batchTimes[_chainId];
 
         require(batchTimesOfChain.length > 0, "No disputable batch has been appended yet");
@@ -269,7 +380,7 @@ contract MVM_StateCommitmentChain is IMVMStateCommitmentChain, Lib_AddressResolv
      * @return _inside Whether or not the batch is inside the fraud proof window.
      */
     function _insideFraudProofWindowByChainId(
-       uint256 _timestamp
+        uint256 _timestamp
     ) internal view returns (bool _inside) {
         require(_timestamp != 0, "Batch header timestamp cannot be zero");
         return _timestamp + FRAUD_PROOF_WINDOW > block.timestamp;
@@ -290,11 +401,10 @@ contract MVM_StateCommitmentChain is IMVMStateCommitmentChain, Lib_AddressResolv
      * @param _lastSequencerTimestamp Timestamp of the last batch submitted by the sequencer.
      * @return Encoded batch context.
      */
-    function _makeBatchExtraData(uint40 _totalElements, uint40 _lastSequencerTimestamp)
-        internal
-        pure
-        returns (bytes27)
-    {
+    function _makeBatchExtraData(
+        uint40 _totalElements,
+        uint40 _lastSequencerTimestamp
+    ) internal pure returns (bytes27) {
         bytes27 extraData;
         assembly {
             extraData := _totalElements
@@ -308,12 +418,9 @@ contract MVM_StateCommitmentChain is IMVMStateCommitmentChain, Lib_AddressResolv
     /**
      * @inheritdoc IMVMStateCommitmentChain
      */
-    function getTotalElementsByChainId(uint256 _chainId)
-        public
-        view
-        override
-        returns (uint256 _totalElements)
-    {
+    function getTotalElementsByChainId(
+        uint256 _chainId
+    ) public view override returns (uint256 _totalElements) {
         (uint40 totalElements, ) = _getBatchExtraDataByChainId(_chainId);
         return uint256(totalElements);
     }
@@ -321,24 +428,18 @@ contract MVM_StateCommitmentChain is IMVMStateCommitmentChain, Lib_AddressResolv
     /**
      * @inheritdoc IMVMStateCommitmentChain
      */
-    function getTotalBatchesByChainId(uint256 _chainId)
-        public
-        view
-        override
-        returns (uint256 _totalBatches)
-    {
+    function getTotalBatchesByChainId(
+        uint256 _chainId
+    ) public view override returns (uint256 _totalBatches) {
         return batches().lengthByChainId(_chainId);
     }
 
     /**
      * @inheritdoc IMVMStateCommitmentChain
      */
-    function getLastSequencerTimestampByChainId(uint256 _chainId)
-        public
-        view
-        override
-        returns (uint256 _lastSequencerTimestamp)
-    {
+    function getLastSequencerTimestampByChainId(
+        uint256 _chainId
+    ) public view override returns (uint256 _lastSequencerTimestamp) {
         (, uint40 lastSequencerTimestamp) = _getBatchExtraDataByChainId(_chainId);
         return uint256(lastSequencerTimestamp);
     }
@@ -350,7 +451,7 @@ contract MVM_StateCommitmentChain is IMVMStateCommitmentChain, Lib_AddressResolv
         uint256 _chainId,
         bytes32[] memory _batch,
         uint256 _shouldStartAtElement,
-        string memory _proposer,
+        string memory, // Note: _proposerName, not used
         bytes32 _lastBatchBlockHash,
         uint256 _lastBatchBlockNumber
     ) public override {
@@ -361,27 +462,12 @@ contract MVM_StateCommitmentChain is IMVMStateCommitmentChain, Lib_AddressResolv
             "Actual batch start index does not match expected start index."
         );
 
-        address proposerAddr = resolve(_proposer);
-
-        // Proposers must have previously staked at the BondManager
-        require(
-            IBondManager(resolve("BondManager")).isCollateralizedByChainId(
-                _chainId,
-                msg.sender,
-                proposerAddr
-            ),
-            "Proposer does not have enough collateral posted"
-        );
+        // msg sender must be the proposer
+        address proposerAddr = iMVM_ProposerRegistry(resolve(MVM_PROPOSER_REGISTRY_NAME))
+            .getProposer(_chainId);
+        require(proposerAddr == msg.sender, "Proposer is not the current proposer for this chain");
 
         require(_batch.length > 0, "Cannot submit an empty state batch.");
-
-        // Not check this when submit transaction batch to inbox address
-        // require(
-        //     getTotalElementsByChainId(_chainId) + _batch.length <=
-        //         ICanonicalTransactionChain(resolve("CanonicalTransactionChain"))
-        //             .getTotalElementsByChainId(_chainId),
-        //     "Number of state roots cannot exceed the number of canonical transactions."
-        // );
 
         // Pass the block's timestamp and the publisher of the data
         // to be used in the fraud proofs
@@ -412,6 +498,11 @@ contract MVM_StateCommitmentChain is IMVMStateCommitmentChain, Lib_AddressResolv
             insideFraudProofWindow(_batchHeader),
             "State batches can only be deleted within the fraud proof window."
         );
+
+        bytes32 stateHeaderHash = batches().getByChainId(_chainId, _batchHeader.batchIndex);
+        require(disputedBatches[stateHeaderHash], "Batch is not disputed");
+        earliestDisputedBlockNumber = 0;
+        disputedBatches[stateHeaderHash] = false;
 
         _deleteBatchByChainId(_chainId, _batchHeader);
     }
@@ -476,11 +567,10 @@ contract MVM_StateCommitmentChain is IMVMStateCommitmentChain, Lib_AddressResolv
      * @param _lastSequencerTimestamp Timestamp of the last batch submitted by the sequencer.
      * @return Encoded batch context.
      */
-    function _makeBatchExtraDataByChainId(uint40 _totalElements, uint40 _lastSequencerTimestamp)
-        internal
-        pure
-        returns (bytes27)
-    {
+    function _makeBatchExtraDataByChainId(
+        uint40 _totalElements,
+        uint40 _lastSequencerTimestamp
+    ) internal pure returns (bytes27) {
         bytes27 extraData;
         assembly {
             extraData := _totalElements
@@ -540,8 +630,14 @@ contract MVM_StateCommitmentChain is IMVMStateCommitmentChain, Lib_AddressResolv
         );
 
         bytes16[] storage batchTimesOfChain = batchTimes[_chainId];
-        batchTimesOfChain.push(bytes16(uint128(uint256(lastSequencerTimestamp) << 64) | uint128(batchHeader.batchIndex)));
-        batchLastL2BlockNumbers[batchHeaderHash] = batchHeader.prevTotalElements + batchHeader.batchSize;
+        batchTimesOfChain.push(
+            bytes16(
+                uint128(uint256(lastSequencerTimestamp) << 64) | uint128(batchHeader.batchIndex)
+            )
+        );
+        batchLastL2BlockNumbers[batchHeaderHash] =
+            batchHeader.prevTotalElements +
+            batchHeader.batchSize;
     }
 
     /**
@@ -561,7 +657,10 @@ contract MVM_StateCommitmentChain is IMVMStateCommitmentChain, Lib_AddressResolv
 
         // clear the fdg extra data if needed
         if (_batchHeader.extraData.length >= 0x80) {
-            (uint256 timestamp, , , ) = abi.decode(_batchHeader.extraData, (uint256, address, bytes32, uint256));
+            (uint256 timestamp, , , ) = abi.decode(
+                _batchHeader.extraData,
+                (uint256, address, bytes32, uint256)
+            );
             (, bytes32 anchoredBatchHeaderHash, ) = _findBatchWithinTimeWindow(_chainId, timestamp);
 
             bytes32 batchHeaderHash = Lib_OVMCodec.hashBatchHeader(_batchHeader);

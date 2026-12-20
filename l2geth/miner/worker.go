@@ -409,7 +409,7 @@ func (w *worker) newWorkLoop(recommit time.Duration) {
 			}
 			// log.Debug("Special info in worker: newWorkLoop timer.C", "resubmit", resubmit, "cmp to DeSeqBlock", w.chain.CurrentBlock().NumberU64()+1)
 			seqModel, mpcEnabled := w.eth.SyncService().GetSeqAndMpcStatus()
-			log.Info("Miner newWorkLoop time.C", "seqModel", seqModel, "mpcEnabled", mpcEnabled, "isRunning", w.isRunning(), "resubmit", resubmit)
+			log.Debug("Miner newWorkLoop time.C", "seqModel", seqModel, "mpcEnabled", mpcEnabled, "isRunning", w.isRunning(), "resubmit", resubmit)
 			if !seqModel {
 				continue
 			}
@@ -418,7 +418,7 @@ func (w *worker) newWorkLoop(recommit time.Duration) {
 			if w.isRunning() && resubmit {
 				// Short circuit if no new transaction arrives.
 				if atomic.LoadInt32(&w.newTxs) == 0 {
-					log.Info("Miner newWorkLoop time.C, timer reset by w.newTxs empty")
+					log.Debug("Miner newWorkLoop time.C, timer reset by w.newTxs empty")
 					timer.Reset(recommit)
 					continue
 				}
@@ -681,8 +681,8 @@ func (w *worker) taskLoop() {
 			stopCh, prev = make(chan struct{}), sealHash
 
 			if w.skipSealHook != nil && w.skipSealHook(task) {
-				w.handleErrInTask(errors.New("Block sealing skiped"), true)
-				log.Error("Block sealing skiped", "sealHash", sealHash)
+				w.handleErrInTask(errors.New("Block sealing skipped"), true)
+				log.Error("Block sealing skipped", "sealHash", sealHash)
 				continue
 			}
 			w.pendingMu.Lock()
@@ -812,6 +812,10 @@ func (w *worker) resultLoop() {
 func (w *worker) makeCurrent(parent *types.Block, header *types.Header) error {
 	state, err := w.chain.StateAt(parent.Root())
 	if err != nil {
+		return err
+	}
+	// Single-transaction and DeSeq blocks both start from this parent state.
+	if err := state.ApplyMetisBalanceReset(w.chainConfig, header.Number); err != nil {
 		return err
 	}
 	env := &environment{
@@ -1172,11 +1176,11 @@ func (w *worker) commitNewTxDeSeq(txs []*types.Transaction, blockTime uint64) er
 			index := num.Uint64()
 			if *meta.Index < index {
 				log.Info("commitNewTx ", "get meta index ", *meta.Index, "parent.Number() ", index)
-				return fmt.Errorf("Failed to check meta index too small: %w, parent number: %w", *meta.Index, index)
+				return fmt.Errorf("Failed to check meta index too small: %d, parent number: %d", *meta.Index, index)
 			}
 			// Check meta.Index again, it should be equal with index
 			if *meta.Index > index {
-				return fmt.Errorf("Failed to check meta index too large: %w, parent number: %w", *meta.Index, index)
+				return fmt.Errorf("Failed to check meta index too large: %d, parent number: %d", *meta.Index, index)
 			}
 		}
 		if meta := tx.GetMeta(); meta.Index == nil {

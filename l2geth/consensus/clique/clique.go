@@ -27,8 +27,8 @@ import (
 	"sync"
 	"time"
 
+	sha3 "github.com/ethereum/go-ethereum/crypto/keccak"
 	lru "github.com/hashicorp/golang-lru"
-	"golang.org/x/crypto/sha3"
 
 	"github.com/MetisProtocol/mvm/l2geth/accounts"
 	"github.com/MetisProtocol/mvm/l2geth/common"
@@ -37,13 +37,13 @@ import (
 	"github.com/MetisProtocol/mvm/l2geth/consensus/misc"
 	"github.com/MetisProtocol/mvm/l2geth/core/state"
 	"github.com/MetisProtocol/mvm/l2geth/core/types"
-	"github.com/MetisProtocol/mvm/l2geth/crypto"
 	"github.com/MetisProtocol/mvm/l2geth/ethdb"
 	"github.com/MetisProtocol/mvm/l2geth/log"
 	"github.com/MetisProtocol/mvm/l2geth/params"
 	"github.com/MetisProtocol/mvm/l2geth/rlp"
 	"github.com/MetisProtocol/mvm/l2geth/rollup/rcfg"
 	"github.com/MetisProtocol/mvm/l2geth/rpc"
+	"github.com/ethereum/go-ethereum/crypto"
 )
 
 const (
@@ -338,7 +338,6 @@ func (c *Clique) verifyCascadingFields(chain consensus.ChainReader, header *type
 		if parent.Time+c.config.Period > header.Time {
 			return ErrInvalidTimestamp
 		}
-
 	}
 	// Retrieve the snapshot needed to verify this header and cache it
 	snap, err := c.snapshot(chain, number-1, header.ParentHash, parents)

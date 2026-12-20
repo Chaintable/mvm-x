@@ -1,11 +1,16 @@
 /* External Imports */
+import {
+  createMetricsServer,
+  Logger,
+  LogLevel,
+  Metrics,
+} from '@eth-optimism/common-ts'
 import { Bcfg, L2Provider, MinioConfig } from '@metis.io/core-utils'
 import * as Sentry from '@sentry/node'
-import { createMetricsServer, Logger, Metrics } from '@eth-optimism/common-ts'
-import { ethers, HDNodeWallet, JsonRpcProvider, Signer, Wallet } from 'ethersv6'
-import * as dotenv from 'dotenv'
 import Config from 'bcfg'
 import { loadTrustedSetup } from 'c-kzg'
+import * as dotenv from 'dotenv'
+import { ethers, HDNodeWallet, JsonRpcProvider, Signer, Wallet } from 'ethersv6'
 
 /* Internal Imports */
 import {
@@ -149,11 +154,15 @@ export const run = async () => {
     // Initialize Sentry for Batch Submitter deployed to a network
     logger = new Logger({
       name,
+      level: (process.env.LOG_LEVEL as LogLevel) || 'info',
       sentryOptions,
     })
   } else {
     // Skip initializing Sentry
-    logger = new Logger({ name })
+    logger = new Logger({
+      name,
+      level: (process.env.LOG_LEVEL as LogLevel) || 'info',
+    })
   }
 
   const useHardhat = config.bool('use-hardhat', !!env.USE_HARDHAT)
@@ -281,10 +290,6 @@ export const run = async () => {
     'min-gas-price-in-gwei',
     parseInt(env.MIN_GAS_PRICE_IN_GWEI, 10) || 0
   )
-  const MAX_GAS_PRICE_IN_GWEI = config.uint(
-    'max-gas-price-in-gwei',
-    parseInt(env.MAX_GAS_PRICE_IN_GWEI, 10) || 70
-  )
   const GAS_RETRY_INCREMENT = config.uint(
     'gas-retry-increment',
     parseInt(env.GAS_RETRY_INCREMENT, 10) || 5
@@ -292,6 +297,10 @@ export const run = async () => {
   const GAS_THRESHOLD_IN_GWEI = config.uint(
     'gas-threshold-in-gwei',
     parseInt(env.GAS_THRESHOLD_IN_GWEI, 10) || 100
+  )
+  const BLOB_GAS_THRESHOLD_IN_GWEI = config.uint(
+    'blob-gas-threshold-in-gwei',
+    parseInt(env.GAS_THRESHOLD_IN_GWEI, 10) || 1000
   )
 
   // Private keys & mnemonics
@@ -491,8 +500,16 @@ export const run = async () => {
 
   const clearPendingTxs = requiredEnvVars.CLEAR_PENDING_TXS
 
-  const l2Provider = new L2Provider(requiredEnvVars.L2_NODE_WEB3_URL)
-  const l1Provider = new JsonRpcProvider(requiredEnvVars.L1_NODE_WEB3_URL)
+  const l2Provider = new L2Provider(
+    requiredEnvVars.L2_NODE_WEB3_URL,
+    undefined,
+    { staticNetwork: true }
+  )
+  const l1Provider = new JsonRpcProvider(
+    requiredEnvVars.L1_NODE_WEB3_URL,
+    undefined,
+    { staticNetwork: true }
+  )
 
   const sequencerSigner: Signer = await getSequencerSigner()
   const localBlobSignerConfigured =
@@ -524,20 +541,14 @@ export const run = async () => {
     resubmissionTimeout: requiredEnvVars.RESUBMISSION_TIMEOUT * 1_000,
     minGasPriceInGwei: MIN_GAS_PRICE_IN_GWEI,
     maxGasPriceInGwei: GAS_THRESHOLD_IN_GWEI,
+    maxBlobGasPriceInGwei: BLOB_GAS_THRESHOLD_IN_GWEI,
     gasRetryIncrement: GAS_RETRY_INCREMENT,
+    numConfirmations: requiredEnvVars.NUM_CONFIRMATIONS,
   }
   const txBatchTxSubmitter: TransactionSubmitter =
-    new YnatmTransactionSubmitter(
-      sequencerSigner,
-      resubmissionConfig,
-      requiredEnvVars.NUM_CONFIRMATIONS
-    )
+    new YnatmTransactionSubmitter(sequencerSigner, resubmissionConfig)
   const blobTxSubmitter: TransactionSubmitter = localBlobSignerConfigured
-    ? new YnatmTransactionSubmitter(
-        blobSigner,
-        resubmissionConfig,
-        requiredEnvVars.NUM_CONFIRMATIONS
-      )
+    ? new YnatmTransactionSubmitter(blobSigner, resubmissionConfig)
     : null
   let minioConfig: MinioConfig = null
   if (
@@ -595,11 +606,7 @@ export const run = async () => {
   )
 
   const stateBatchTxSubmitter: TransactionSubmitter =
-    new YnatmTransactionSubmitter(
-      proposerSigner,
-      resubmissionConfig,
-      requiredEnvVars.NUM_CONFIRMATIONS
-    )
+    new YnatmTransactionSubmitter(proposerSigner, resubmissionConfig)
   const stateBatchSubmitter = new StateBatchSubmitter(
     proposerSigner,
     l1Provider,

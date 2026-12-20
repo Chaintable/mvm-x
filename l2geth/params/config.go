@@ -22,7 +22,7 @@ import (
 	"math/big"
 
 	"github.com/MetisProtocol/mvm/l2geth/common"
-	"github.com/MetisProtocol/mvm/l2geth/crypto"
+	"github.com/ethereum/go-ethereum/crypto"
 )
 
 // Genesis hashes to enforce below configs on.
@@ -239,6 +239,10 @@ var (
 
 	// MetisSepoliaRFDUpdateForkNum is the height at which the refund(RFD) update fork activates on Goerli.
 	MetisSepoliaRFDUpdateForkNum = big.NewInt(600000)
+
+	// MetisMainnetBalanceResetBlock schedules the one-time Andromeda burn
+	// and zero-address correction before the first transaction in this block.
+	MetisMainnetBalanceResetBlock = big.NewInt(23_552_355)
 
 	MetisMainnetRollupConfig = &MVMRollupConfig{
 		SeqSetContract:   common.HexToAddress("0x0fe382b74C3894B65c10E5C12ae60Bbd8FAf5b48"),
@@ -526,8 +530,28 @@ func (c *ChainConfig) IsSeqSetPeerEnabled(num *big.Int) bool {
 	return isForked(MetisFallbackRollupConfig.SeqSetPeerHeight, num)
 }
 
+// IsRollupTxValidationEnabled selects per-transaction enqueue and sequencer checks.
+func (c *ChainConfig) IsRollupTxValidationEnabled(height uint64) bool {
+	switch {
+	case c.IsMetisMainnet():
+		return height > 23_530_028
+	case c.ChainID.Cmp(MetisSepoliaChainID) == 0:
+		return height > 14_095_704
+	default:
+		return true
+	}
+}
+
 func (c *ChainConfig) IsMetisMainnet() bool {
 	return c.ChainID.Cmp(MetisMainnetChainID) == 0
+}
+
+// MetisBalanceResetBlock returns the schedule shared by l2geth and op-program.
+func (c *ChainConfig) MetisBalanceResetBlock() *big.Int {
+	if c.ChainID != nil && c.IsMetisMainnet() {
+		return MetisMainnetBalanceResetBlock
+	}
+	return nil
 }
 
 // CheckCompatible checks whether scheduled fork transitions have been imported

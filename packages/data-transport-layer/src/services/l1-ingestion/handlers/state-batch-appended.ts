@@ -1,15 +1,15 @@
 /* Imports: External */
 import { getContractDefinition } from '@metis.io/contracts'
-import { Interface, toNumber, ethers } from 'ethersv6'
+import { ethers, Interface, toNumber } from 'ethersv6'
 
 /* Imports: Internal */
 import {
   EventArgsStateBatchAppended,
-  StateRootBatchEntry,
+  EventHandlerSet,
   StateBatchAppendedExtraData,
   StateBatchAppendedParsedEvent,
+  StateRootBatchEntry,
   StateRootEntry,
-  EventHandlerSet,
 } from '../../../types'
 import { MissingElementError } from './errors'
 
@@ -38,7 +38,7 @@ export const handleEventsStateBatchAppended: EventHandlerSet<
       l1TransactionData: l1Transaction.data,
     }
   },
-  parseEvent: async (event, extraData, chainId, options) => {
+  parseEvent: async (event, extraData, l2ChainId, _, options) => {
     const decodeTx = (abi: string) =>
       new Interface(getContractDefinition(abi).abi).decodeFunctionData(
         'appendStateBatchByChainId',
@@ -46,6 +46,7 @@ export const handleEventsStateBatchAppended: EventHandlerSet<
       )[1]
 
     let stateRoots: any
+    // Note: we use options.l2ChainId here because it's just for a metadata
     const chainDb = await options.dbs.getTransportDbByChainId(options.l2ChainId)
     const upgrades = await chainDb.getUpgrades()
     if (upgrades && upgrades.fpUpgraded) {

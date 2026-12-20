@@ -34,9 +34,9 @@ import (
 	"github.com/MetisProtocol/mvm/l2geth/core/state"
 	"github.com/MetisProtocol/mvm/l2geth/core/types"
 	"github.com/MetisProtocol/mvm/l2geth/core/vm"
-	"github.com/MetisProtocol/mvm/l2geth/crypto"
 	"github.com/MetisProtocol/mvm/l2geth/ethdb"
 	"github.com/MetisProtocol/mvm/l2geth/params"
+	"github.com/ethereum/go-ethereum/crypto"
 )
 
 // So we can deterministically seed different blockchains
@@ -1001,7 +1001,9 @@ func TestLogRebirth(t *testing.T) {
 		chanval := reflect.ValueOf(sink)
 		chantyp := chanval.Type()
 		if chantyp.Kind() != reflect.Chan || chantyp.ChanDir()&reflect.RecvDir == 0 {
-			t.Fatalf("invalid channel, given type %v", chantyp)
+			t.Errorf("invalid channel, given type %v", chantyp)
+			result <- false
+			return
 		}
 		cnt := 0
 		var recv []reflect.Value
@@ -1266,7 +1268,6 @@ done:
 		t.Errorf("unexpected event fired: %v", e)
 	case <-time.After(250 * time.Millisecond):
 	}
-
 }
 
 // Tests if the canonical block can be fetched from the database during chain insertion.
@@ -1807,7 +1808,6 @@ func TestLowDiffLongChain(t *testing.T) {
 // - A common ancestor is placed at prune-point + blocksBetweenCommonAncestorAndPruneblock
 // - The sidechain S is prepended with numCanonBlocksInSidechain blocks from the canon chain
 func testSideImport(t *testing.T, numCanonBlocksInSidechain, blocksBetweenCommonAncestorAndPruneblock int) {
-
 	// Generate a canonical chain to act as the main dataset
 	engine := ethash.NewFaker()
 	db := rawdb.NewMemoryDatabase()
@@ -1920,6 +1920,9 @@ func testInsertKnownChainData(t *testing.T, typ string) {
 		t.Fatalf("failed to create tester chain: %v", err)
 	}
 
+	defer chaindb.Close()
+	defer chain.Stop()
+
 	var (
 		inserter func(blocks []*types.Block, receipts []types.Receipts) error
 		asserter func(t *testing.T, block *types.Block)
@@ -2008,11 +2011,23 @@ func testInsertKnownChainData(t *testing.T, typ string) {
 		rollback = append(rollback, blocks3[i].Hash())
 	}
 	chain.Rollback(rollback)
+	rolledBackHead := chain.CurrentBlock()
 
 	if err := inserter(append(blocks, blocks2...), append(receipts, receipts2...)); err != nil {
 		t.Fatalf("failed to insert chain data: %v", err)
 	}
-	asserter(t, blocks2[len(blocks2)-1])
+	if typ == "blocks" {
+		// Metis intentionally does not call writeKnownBlock on re-import.
+		// Known blocks retain their data but cannot advance the rolled-back head.
+		asserter(t, rolledBackHead)
+		for _, block := range blocks2 {
+			if !chain.HasBlockAndState(block.Hash(), block.NumberU64()) {
+				t.Fatalf("known block %d lost data", block.NumberU64())
+			}
+		}
+	} else {
+		asserter(t, blocks2[len(blocks2)-1])
+	}
 }
 
 // getLongAndShortChains returns two chains,
@@ -2191,7 +2206,6 @@ func benchmarkLargeNumberOfValueToNonexisting(b *testing.B, numTxs, numBlocks in
 		b.StopTimer()
 		if got := chain.CurrentBlock().Transactions().Len(); got != numTxs*numBlocks {
 			b.Fatalf("Transactions were not included, expected %d, got %d", numTxs*numBlocks, got)
-
 		}
 	}
 }

@@ -81,9 +81,10 @@ type ProtocolManager struct {
 	blockchain *core.BlockChain
 	maxPeers   int
 
-	downloader *downloader.Downloader
-	fetcher    *fetcher.Fetcher
-	peers      *peerSet
+	downloader         *downloader.Downloader
+	fetcher            *fetcher.Fetcher
+	blockPeerWhitelist *BlockPeerWhitelist
+	peers              *peerSet
 
 	eventMux      *event.TypeMux
 	txsCh         chan core.NewTxsEvent
@@ -104,7 +105,7 @@ type ProtocolManager struct {
 
 	// NOTE 20210724, a ticker for fetcher
 	tickerFetcherSync *time.Ticker
-	peerSyncTime      int64
+	peerSyncTime      atomic.Int64
 	// Node config for check if rollup on
 	nodeHTTPModules                []string
 	rollupGpo                      *gasprice.RollupOracle
@@ -183,19 +184,15 @@ func NewProtocolManager(config *params.ChainConfig, checkpoint *params.TrustedCh
 			return nil
 		}
 		seqAdapter := manager.syncService.RollupAdapter()
-		if seqAdapter == nil || rcfg.SeqValidHeight == 0 {
-			return nil
-		}
 		rollupClient := manager.syncService.RollupClient()
-		// syncEnqueueIndex := manager.syncService.GetLatestEnqueueIndex()
-		// var latestEnqueueIndex uint64
-		// if syncEnqueueIndex != nil {
-		// 	latestEnqueueIndex = *syncEnqueueIndex
-		// }
 		currentBN := manager.blockchain.CurrentBlock().NumberU64()
-		seqModel, mpcEnabled := manager.syncService.GetSeqAndMpcStatus()
-		// sequencer check enabled: sequencer (not verifier), mpc enabled, current block number >= config seqValidHeight, current block number > startup network block number
-		seqCheckEnabled := seqModel && mpcEnabled && currentBN >= seqAdapter.GetSeqValidHeight() && manager.syncService.IsAboveStartHeight(currentBN)
+		var seqValidHeight uint64
+		var seqCheckEnabled bool
+		if seqAdapter != nil && rcfg.SeqValidHeight != 0 {
+			seqValidHeight = seqAdapter.GetSeqValidHeight()
+			seqModel, mpcEnabled := manager.syncService.GetSeqAndMpcStatus()
+			seqCheckEnabled = seqModel && mpcEnabled && currentBN >= seqValidHeight && manager.syncService.IsAboveStartHeight(currentBN)
+		}
 		var currentEpoch struct {
 			Number     *big.Int
 			Signer     common.Address
@@ -213,7 +210,7 @@ func NewProtocolManager(config *params.ChainConfig, checkpoint *params.TrustedCh
 		currentSelfSeq := manager.syncService.IsSelfSeqAddress(currentEpoch.Signer)
 		for _, block := range blocks {
 			if block.Transactions().Len() == 0 {
-				continue
+				return core.ErrEmptyBlock
 			}
 			blockNumber := block.NumberU64()
 			// check seqset range
@@ -229,56 +226,12 @@ func NewProtocolManager(config *params.ChainConfig, checkpoint *params.TrustedCh
 					return errors.New(errInfo)
 				}
 			}
-			if seqAdapter.GetSeqValidHeight() > 0 && blockNumber >= seqAdapter.GetSeqValidHeight() {
-				tx := block.Transactions()[0]
-				// enqueue tx should not verify sequencer sign
-				if tx.QueueOrigin() == types.QueueOriginL1ToL2 {
-					// check enquene index
-					queueIndex := tx.GetMeta().QueueIndex
-					if queueIndex == nil {
-						return errors.New("handler blocksBeforeInsert invalid queue")
-					}
-					// Not check this index, always get known blocks
-					// if syncEnqueueIndex != nil && *queueIndex <= latestEnqueueIndex {
-					// 	// queueIndex should >= 0
-					// 	errInfo := fmt.Sprintf("handler blocksBeforeInsert queue index replay, latest enqueue index %v, queue index %v", latestEnqueueIndex, *queueIndex)
-					// 	log.Error(errInfo)
-					// 	return errors.New(errInfo)
-					// }
-					// syncEnqueueIndex = queueIndex
-					// latestEnqueueIndex = *queueIndex
-					// check args with dtl l1 enqueue
-					txEnqueue, err := rollupClient.GetEnqueue(*queueIndex)
-					if err != nil {
-						log.Error("handler blocksBeforeInsert get enqueue", "err", err)
-						return err
-					}
-					if txEnqueue.Hash() != tx.Hash() {
-						errInfo := fmt.Sprintf("handler blocksBeforeInsert incorrect queue, incoming hash %v, queue hash %v", tx.Hash().Hex(), txEnqueue.Hash().Hex())
-						log.Error(errInfo)
-						return errors.New(errInfo)
-					}
-					continue
-				}
-				signature := tx.GetSeqSign()
-				if signature == nil {
-					errInfo := "handler blocksBeforeInsert with nil tx signature"
-					log.Error(errInfo)
-					return errors.New(errInfo)
-				}
-				recoverSeq, err := seqAdapter.RecoverSeqAddress(tx)
-				if err != nil {
-					log.Error("handler blocksBeforeInsert RecoverSeqAddress err", err)
-					return err
-				}
-				log.Debug(fmt.Sprintf("handler blocksBeforeInsert tx seq %v", recoverSeq), "number", blockNumber)
-				// check prevent sequencer signer and height of PoS
-				shouldPrevent := seqAdapter.IsPreRespanSequencer(recoverSeq, blockNumber)
-				if shouldPrevent {
-					errInfo := "handler blocksBeforeInsert with prevent by respan"
-					log.Error(errInfo, "recoverSeq", recoverSeq, "number", blockNumber)
-					return errors.New(errInfo)
-				}
+			firstTxChecksEnabled := seqValidHeight > 0 && blockNumber >= seqValidHeight
+			if err := validateBlockEnqueues(config, block, firstTxChecksEnabled, rollupClient); err != nil {
+				return err
+			}
+			if err := validateBlockSignatures(config, block, seqAdapter, firstTxChecksEnabled); err != nil {
+				return err
 			}
 		}
 		return nil
@@ -291,6 +244,18 @@ func NewProtocolManager(config *params.ChainConfig, checkpoint *params.TrustedCh
 		manager.updateGasPrice(blocks)
 	}
 	manager.downloader = downloader.New(manager.checkpointNumber, chaindb, stateBloom, manager.eventMux, blockchain, nil, manager.removePeer, blocksInsertedDownloader, blocksBeforeInsert)
+	if syncService != nil {
+		// Receipt imports historically skipped sequencer and first-transaction checks.
+		manager.downloader.SetFastSyncBlockValidator(func(block *types.Block) error {
+			if err := validateBlockEnqueues(config, block, false, syncService.RollupClient()); err != nil {
+				return err
+			}
+			if err := validateBlockSignatures(config, block, syncService.RollupAdapter(), false); err != nil {
+				return err
+			}
+			return manager.validateFastSyncRecommit(block)
+		})
+	}
 
 	// Construct the fetcher (short sync)
 	validator := func(header *types.Header) error {
@@ -342,6 +307,83 @@ func NewProtocolManager(config *params.ChainConfig, checkpoint *params.TrustedCh
 	return manager, nil
 }
 
+// Receipt imports skip processSeqSetBlock. A standalone recommit needs
+// the MPC from this specific parent, which fast sync may not have downloaded.
+func (pm *ProtocolManager) validateFastSyncRecommit(block *types.Block) error {
+	config := pm.blockchain.Config()
+	txs := block.Transactions()
+	if !config.IsRollupTxValidationEnabled(block.NumberU64()) {
+		return nil
+	}
+	if _, ok := core.StandaloneRecommit(txs, config.MetisSeqSetContract()); !ok {
+		return nil
+	}
+	parent := pm.blockchain.GetHeader(block.ParentHash(), block.NumberU64()-1)
+	if parent == nil {
+		return fmt.Errorf("missing parent header for recommit at block %d", block.NumberU64())
+	}
+	statedb, err := pm.blockchain.StateAt(parent.Root)
+	if err == nil {
+		err = pm.blockchain.ValidateRecommitSender(statedb, txs[0])
+		if statedb.Error() == nil {
+			return err
+		}
+	}
+	// Abort before writing receipts. The next sync cycle will execute blocks
+	// from the full head and validate the recommit against its parent state.
+	atomic.StoreUint32(&pm.fastSync, 0)
+	return fmt.Errorf("recommit at block %d requires parent state, switching to full sync: %w", block.NumberU64(), err)
+}
+
+func validateBlockSignatures(config *params.ChainConfig, block *types.Block, adapter rollup.RollupAdapter, checkLegacyFirst bool) error {
+	txs := block.Transactions()
+	if len(txs) == 0 {
+		return core.ErrEmptyBlock
+	}
+	height := block.NumberU64()
+	var signer common.Address
+	if config.IsRollupTxValidationEnabled(height) {
+		addr, err := core.RecoverBlockSequencer(txs)
+		if err != nil || addr == nil {
+			return err
+		}
+		signer = *addr
+		if incoming, ok := core.StandaloneRecommit(txs, config.MetisSeqSetContract()); ok {
+			if signer != incoming {
+				return core.ErrIncorrectSequencer
+			}
+			if _, err := types.Sender(types.NewEIP155Signer(config.ChainID), txs[0]); err != nil {
+				return core.ErrInvalidRecommitSender
+			}
+		}
+	} else {
+		if !checkLegacyFirst || txs[0].QueueOrigin() == types.QueueOriginL1ToL2 {
+			return nil
+		}
+		var err error
+		signer, err = core.RecoverSeqAddress(txs[0])
+		if err != nil {
+			return err
+		}
+	}
+	if adapter != nil && adapter.IsPreRespanSequencer(signer.Hex(), height) {
+		return errors.New("handler blocksBeforeInsert with prevent by respan")
+	}
+	return nil
+}
+
+func validateBlockEnqueues(config *params.ChainConfig, block *types.Block, checkLegacyFirst bool, client rollup.RollupClient) error {
+	txs := block.Transactions()
+	checkAll := config.IsRollupTxValidationEnabled(block.NumberU64())
+	if !checkAll {
+		if !checkLegacyFirst || len(txs) == 0 {
+			return nil
+		}
+		txs = txs[:1]
+	}
+	return rollup.ValidateEnqueues(txs, client, checkAll)
+}
+
 func (pm *ProtocolManager) makeProtocol(version uint) p2p.Protocol {
 	length, ok := protocolLengths[version]
 	if !ok {
@@ -384,37 +426,15 @@ func (pm *ProtocolManager) removePeer(id string) {
 	log.Debug("Removing Ethereum peer", "peer", id)
 
 	// Unregister the peer from the downloader and Ethereum peer set
-	pm.downloader.UnregisterPeer(id)
+	if pm.allowBlockSource(peer) {
+		pm.downloader.UnregisterPeer(id)
+	}
 	if err := pm.peers.Unregister(id); err != nil {
 		log.Error("Peer removal failed", "peer", id, "err", err)
 	}
 	// Hard disconnect at the networking layer
 	if peer != nil {
 		peer.Peer.Disconnect(p2p.DiscUselessPeer)
-	}
-}
-
-// start a ticker to resolve peer block writter abort by future blocks
-func (pm *ProtocolManager) startFetcherTicker() {
-	// NOTE 20210724
-	pm.tickerFetcherSync = time.NewTicker(5 * time.Second)
-	for {
-		select {
-		case <-pm.tickerFetcherSync.C:
-			ts := time.Now().Unix()
-			if rcfg.PeerHealthCheckSeconds > 0 && pm.peerSyncTime > 0 && ts-pm.peerSyncTime > rcfg.PeerHealthCheckSeconds {
-				// restart peer connection
-				log.Info("Need reconnect peers", "seconds", ts-pm.peerSyncTime, "peers len", pm.peers.Len())
-
-				peerList := pm.peers.peers
-				for _, p := range peerList {
-					pm.removePeer(p.id)
-					pm.handle(p)
-				}
-				pm.peerSyncTime = time.Now().Unix()
-				log.Info("All peers reconnecting", "peers len", pm.peers.Len())
-			}
-		}
 	}
 }
 
@@ -433,8 +453,6 @@ func (pm *ProtocolManager) Start(maxPeers int) {
 	// start sync handlers
 	go pm.syncer()
 	go pm.txsyncLoop()
-
-	go pm.startFetcherTicker()
 }
 
 func (pm *ProtocolManager) Stop() {
@@ -503,8 +521,10 @@ func (pm *ProtocolManager) handle(p *peer) error {
 	defer pm.removePeer(p.id)
 
 	// Register the peer in the downloader. If the downloader considers it banned, we disconnect
-	if err := pm.downloader.RegisterPeer(p.id, p.version, p); err != nil {
-		return err
+	if pm.allowBlockSource(p) {
+		if err := pm.downloader.RegisterPeer(p.id, p.version, p); err != nil {
+			return err
+		}
 	}
 	// Propagate existing transactions. new transactions appearing
 	// after this will be sent via broadcasts.
@@ -557,7 +577,7 @@ func (pm *ProtocolManager) handleMsg(p *peer) error {
 	}
 
 	if msg.Code != StatusMsg && msg.Code != GetNodeDataMsg && msg.Code != NodeDataMsg {
-		pm.peerSyncTime = time.Now().Unix()
+		pm.peerSyncTime.Store(time.Now().Unix())
 	}
 
 	defer msg.Discard()
@@ -699,7 +719,13 @@ func (pm *ProtocolManager) handleMsg(p *peer) error {
 				}
 				p.Log().Debug("Whitelist block verified", "number", headers[0].Number.Uint64(), "hash", want)
 			}
-			// Irrelevant of the fork checks, send the header to the fetcher just in case
+		}
+		// Challenge responses above remain valid for all peers, but only allowed
+		// sources may supply headers to either import pipeline.
+		if pm.ignoreBlockSource(p, msg.Code) {
+			return nil
+		}
+		if filter {
 			headers = pm.fetcher.FilterHeaders(p.id, headers, time.Now())
 		}
 		if len(headers) > 0 || !filter {
@@ -741,6 +767,9 @@ func (pm *ProtocolManager) handleMsg(p *peer) error {
 		var request blockBodiesData
 		if err := msg.Decode(&request); err != nil {
 			return errResp(ErrDecode, "msg %v: %v", msg, err)
+		}
+		if pm.ignoreBlockSource(p, msg.Code) {
+			return nil
 		}
 		// Deliver them all to the downloader for queuing
 		transactions := make([][]*types.Transaction, len(request))
@@ -795,6 +824,9 @@ func (pm *ProtocolManager) handleMsg(p *peer) error {
 		if err := msg.Decode(&data); err != nil {
 			return errResp(ErrDecode, "msg %v: %v", msg, err)
 		}
+		if pm.ignoreBlockSource(p, msg.Code) {
+			return nil
+		}
 		// Deliver all to the downloader
 		if err := pm.downloader.DeliverNodeData(p.id, data); err != nil {
 			log.Debug("Failed to deliver node state data", "err", err)
@@ -842,6 +874,9 @@ func (pm *ProtocolManager) handleMsg(p *peer) error {
 		if err := msg.Decode(&receipts); err != nil {
 			return errResp(ErrDecode, "msg %v: %v", msg, err)
 		}
+		if pm.ignoreBlockSource(p, msg.Code) {
+			return nil
+		}
 		// Deliver all to the downloader
 		if err := pm.downloader.DeliverReceipts(p.id, receipts); err != nil {
 			log.Debug("Failed to deliver receipts", "err", err)
@@ -851,6 +886,9 @@ func (pm *ProtocolManager) handleMsg(p *peer) error {
 		var announces newBlockHashesData
 		if err := msg.Decode(&announces); err != nil {
 			return errResp(ErrDecode, "%v: %v", msg, err)
+		}
+		if pm.ignoreBlockSource(p, msg.Code) {
+			return nil
 		}
 		// Mark the hashes as present at the remote node
 		for _, block := range announces {
@@ -886,6 +924,9 @@ func (pm *ProtocolManager) handleMsg(p *peer) error {
 			log.Warn("sanityCheck", err)
 			return err
 		}
+		if pm.ignoreBlockSource(p, msg.Code) {
+			return nil
+		}
 		request.Block.ReceivedAt = msg.ReceivedAt
 		request.Block.ReceivedFrom = p
 		// Mark the peer as owning the block and schedule it for import
@@ -914,6 +955,10 @@ func (pm *ProtocolManager) handleMsg(p *peer) error {
 		// Transactions arrived, make sure we have a valid and fresh chain to handle them
 		if atomic.LoadUint32(&pm.acceptTxs) == 0 {
 			break
+		}
+		// Don't process transactions via p2p
+		if rcfg.UsingOVM {
+			return nil
 		}
 		// Transactions can be processed, parse all of them and deliver to the pool
 		var txs []*types.Transaction
@@ -1042,7 +1087,7 @@ func (pm *ProtocolManager) NodeInfo() *NodeInfo {
 }
 
 func (pm *ProtocolManager) HasRPCModule(rpcName string) bool {
-	if pm.nodeHTTPModules == nil || len(pm.nodeHTTPModules) == 0 {
+	if len(pm.nodeHTTPModules) == 0 {
 		return false
 	}
 

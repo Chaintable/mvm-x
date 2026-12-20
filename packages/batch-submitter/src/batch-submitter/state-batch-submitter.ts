@@ -1,34 +1,26 @@
 /* External Imports */
+import { Logger, Metrics } from '@eth-optimism/common-ts'
+import { getContractDefinition } from '@metis.io/contracts'
+import { Bytes32, L2Block, remove0x, RollupInfo } from '@metis.io/core-utils'
 import { Promise as bPromise } from 'bluebird'
 import {
   Contract,
-  ContractTransaction,
   ethers,
   Signer,
   toNumber,
   TransactionReceipt,
 } from 'ethersv6'
-import { getContractDefinition } from '@metis.io/contracts'
-import { Bytes32, L2Block, remove0x, RollupInfo } from '@metis.io/core-utils'
-import { Logger, Metrics } from '@eth-optimism/common-ts'
 
 /* Internal Imports */
 import { BatchSubmitter, BlockRange } from '.'
-import {
-  checkGasFee,
-  MpcClient,
-  setTxEIP1559Fees,
-  TransactionSubmitter,
-  validateTxFeeBeforeMPCSend,
-} from '../utils'
 import { InboxStorage } from '../storage'
+import { MpcClient, setTxEIP1559Fees, TransactionSubmitter } from '../utils'
 
 export class StateBatchSubmitter extends BatchSubmitter {
   // TODO: Change this so that we calculate start = scc.totalElements() and end = ctc.totalElements()!
   // Not based on the length of the L2 chain -- that is only used in the batch submitter
   // Note this means we've got to change the state / end calc logic
 
-  protected l2ChainId: number
   protected syncing: boolean
   protected ctcContract: Contract
   private fraudSubmissionAddress: string
@@ -100,6 +92,10 @@ export class StateBatchSubmitter extends BatchSubmitter {
   /*****************************
    * Batch Submitter Overrides *
    ****************************/
+
+  public _submitType(): string {
+    return 'state'
+  }
 
   public async _updateChainInfo(): Promise<void> {
     const info: RollupInfo = await this._getRollupInfo()
@@ -251,7 +247,8 @@ export class StateBatchSubmitter extends BatchSubmitter {
         )
       }
       this.logger.info(
-        'No state commitments to submit. Skipping batch submission...'
+        'No state commitments to submit. Skipping batch submission...',
+        { startBlock, endBlock }
       )
       return
     }
@@ -266,7 +263,7 @@ export class StateBatchSubmitter extends BatchSubmitter {
     endBlock: number
   ): Promise<TransactionReceipt> {
     // eslint-disable-next-line radix
-    const proposer = parseInt(this.l2ChainId.toString()) + '_MVM_Proposer'
+    const proposer = this.l2ChainId.toString(10) + '_MVM_Proposer'
     const batch = await this._generateStateCommitmentBatch(startBlock, endBlock)
     const sccContract = this.fpUpgraded
       ? this.fpChainContract
@@ -325,11 +322,11 @@ export class StateBatchSubmitter extends BatchSubmitter {
       if (!mpcInfo || !mpcInfo.mpc_address) {
         throw new Error('MPC 1 info get failed')
       }
-      const txUnsign: ContractTransaction = {
+      const txUnsign: ethers.TransactionLike = {
         type: 2,
         to: tx.to,
         data: tx.data,
-        value: ethers.parseEther('0'),
+        value: 0n,
       }
       const mpcAddress = mpcInfo.mpc_address
       txUnsign.nonce = await this.signer.provider.getTransactionCount(
@@ -340,37 +337,27 @@ export class StateBatchSubmitter extends BatchSubmitter {
         from: mpcAddress,
         data: tx.data,
       })
-      txUnsign.chainId = (await this.signer.provider.getNetwork()).chainId
-      // mpc model can use ynatm
-      // tx.gasPrice = gasPrice
+      txUnsign.chainId = this.l1ChainId
+      const replaced = await setTxEIP1559Fees(
+        txUnsign,
+        await this.pendingStorage.getPendingTx(mpcAddress),
+        this.l1Provider,
+        this.resubmissionTimeout
+      )
 
-      this.logger.info('submitting with mpc address', { mpcAddress, txUnsign })
+      this.logger.info('submitting state tx with mpc address', {
+        from: mpcAddress,
+        nonce: txUnsign.nonce,
+        to: tx.to,
+        replaced,
+        startBlock,
+        endBlock,
+      })
 
       const submitSignedTransaction = (): Promise<TransactionReceipt> => {
         return this.transactionSubmitter.submitSignedTransaction(
           txUnsign,
-          async (gasPrice) => {
-            try {
-              await setTxEIP1559Fees(
-                txUnsign,
-                await this.pendingStorage.getPendingTx(mpcAddress),
-                this.l1Provider,
-                this.resubmissionTimeout
-              )
-              checkGasFee(this.logger, this.transactionSubmitter, txUnsign)
-
-              const signedTx = await mpcClient.signTx(
-                txUnsign,
-                mpcInfo.mpc_id,
-                this.mpcSignTimeout
-              )
-              await validateTxFeeBeforeMPCSend(txUnsign, this.l1Provider)
-              return signedTx
-            } catch (e) {
-              this.logger.error('MPC sign tx failed', { error: e })
-              throw e
-            }
-          },
+          () => mpcClient.signTx(txUnsign, mpcInfo.mpc_id, this.mpcSignTimeout),
           this._makeHooks('appendSequencerBatch')
         )
       }
@@ -380,8 +367,10 @@ export class StateBatchSubmitter extends BatchSubmitter {
       )
     }
 
-    this.logger.info('Submitting batch.', {
+    this.logger.info('Submitting state batch.', {
       chainId: this.l2ChainId,
+      startBlock,
+      endBlock,
       proposer,
     })
     const submitTransaction = (): Promise<TransactionReceipt> => {
@@ -400,7 +389,7 @@ export class StateBatchSubmitter extends BatchSubmitter {
     if (!this.useMpc) {
       return true
     }
-    this.logger.info('MPC model balance check of state batch submitter...')
+    this.logger.debug('MPC model balance check of state batch submitter...')
     const mpcClient = new MpcClient(this.mpcUrl, this.logger)
     const mpcInfo = await mpcClient.getLatestMpc('1')
     if (!mpcInfo || !mpcInfo.mpc_address) {
@@ -464,7 +453,7 @@ export class StateBatchSubmitter extends BatchSubmitter {
       { concurrency: 100 }
     )
 
-    const proposer = this.l2ChainId + '_MVM_Proposer'
+    const proposer = this.l2ChainId.toString(10) + '_MVM_Proposer'
     let stateRoots = batch.map((b) => b.stateRoot)
     const sccContract = this.fpUpgraded
       ? this.fpChainContract
@@ -499,7 +488,7 @@ export class StateBatchSubmitter extends BatchSubmitter {
     }
 
     this.logger.info('Generated state commitment batch', {
-      stateRoots, // list of stateRoots
+      stateRootsCount: stateRoots.length,
     })
     return {
       stateRoots,

@@ -1,12 +1,13 @@
 /* External Imports */
+import { Logger, Metrics } from '@eth-optimism/common-ts'
+import { getContractDefinition } from '@metis.io/contracts'
+import { RollupInfo, sleep } from '@metis.io/core-utils'
 import { Contract, ethers, JsonRpcProvider, toNumber } from 'ethersv6'
 import { Counter, Gauge, Histogram } from 'prom-client'
-import { RollupInfo, sleep } from '@metis.io/core-utils'
-import { Logger, Metrics } from '@eth-optimism/common-ts'
+
 /* Internal Imports */
-import { TxSubmissionHooks } from '..'
-import { getContractDefinition } from '@metis.io/contracts'
 import { PendingStorage } from '../storage/pending-storage'
+import { TxSubmissionHooks } from '../utils/tx-submission'
 
 export interface BlockRange {
   start: number
@@ -29,7 +30,8 @@ interface BatchSubmitterMetrics {
 export abstract class BatchSubmitter {
   protected rollupInfo: RollupInfo
   protected chainContract: Contract
-  protected l2ChainId: number
+  protected l2ChainId: bigint
+  protected l1ChainId: bigint
   protected syncing: boolean
   protected lastBatchSubmissionTimestamp: number = 0
   protected metrics: BatchSubmitterMetrics
@@ -70,10 +72,14 @@ export abstract class BatchSubmitter {
   public abstract _updateChainInfo(): Promise<void>
   public abstract _mpcBalanceCheck(): Promise<boolean>
   public abstract _updateFPUpgradeStatus(): Promise<void>
+  public abstract _submitType(): string
 
   public async submitNextBatch(): Promise<ethers.TransactionReceipt> {
     if (typeof this.l2ChainId === 'undefined') {
       this.l2ChainId = await this._getL2ChainId()
+    }
+    if (typeof this.l1ChainId === 'undefined') {
+      this.l1ChainId = await this._getL1ChainId()
     }
     await this._updateChainInfo()
 
@@ -84,13 +90,20 @@ export abstract class BatchSubmitter {
       return
     }
 
-    if (this.useMpc && !(await this._mpcBalanceCheck())) {
-      await sleep(this.resubmissionTimeout)
-      return
+    if (this.useMpc) {
+      const isMpcBalanceSufficient = await this._mpcBalanceCheck()
+      if (!isMpcBalanceSufficient) {
+        this.logger.warn(
+          'MPC address has insufficient balance to submit batch!'
+        )
+        await sleep(this.resubmissionTimeout)
+        return
+      }
     }
 
     this.logger.info('Readying to submit next batch...', {
-      l2ChainId: this.l2ChainId,
+      l1ChainId: this.l1ChainId.toString(),
+      l2ChainId: this.l2ChainId.toString(),
       batchSubmitterAddress: await this.signer.getAddress(),
     })
 
@@ -149,8 +162,14 @@ export abstract class BatchSubmitter {
     return this.l2Provider.send('rollup_getInfo', [])
   }
 
-  protected async _getL2ChainId(): Promise<number> {
-    return toNumber(await this.l2Provider.send('eth_chainId', []))
+  protected async _getL2ChainId(): Promise<bigint> {
+    const { chainId } = await this.l2Provider.getNetwork()
+    return chainId
+  }
+
+  protected async _getL1ChainId(): Promise<bigint> {
+    const { chainId } = await this.l1Provider.getNetwork()
+    return chainId
   }
 
   protected async _getChainAddresses(): Promise<{
@@ -221,6 +240,7 @@ export abstract class BatchSubmitter {
     return {
       beforeSendTransaction: async (tx: ethers.TransactionRequest) => {
         this.logger.info(`Submitting ${txName} transaction`, {
+          txType: tx.type,
           gasPrice: tx.gasPrice ? toNumber(tx.gasPrice) : 0,
           maxFeePerGas: tx.maxFeePerGas ? toNumber(tx.maxFeePerGas) : 0,
           maxPriorityFeePerGas: tx.maxPriorityFeePerGas
@@ -229,7 +249,7 @@ export abstract class BatchSubmitter {
           maxFeePerBlobGas: tx.maxFeePerBlobGas
             ? toNumber(tx.maxFeePerBlobGas)
             : 0,
-          gasLimit: tx.gasLimit ? toNumber(tx.gasLimit) : null,
+          gasLimit: tx.gasLimit ? toNumber(tx.gasLimit) : 0,
           nonce: toNumber(tx.nonce),
           contractAddr: tx.to,
         })
@@ -238,12 +258,9 @@ export abstract class BatchSubmitter {
         this.logger.info(`Submitted ${txName} transaction`, {
           txHash: txResponse.hash,
           from: txResponse.from,
-        })
-        this.logger.debug(`${txName} transaction data`, {
-          data: txResponse.data,
+          nonce: txResponse.nonce,
         })
         await this.pendingStorage.recordPendingTx({
-          batchIndex: txResponse.nonce,
           txHash: txResponse.hash,
           from: txResponse.from,
           nonce: txResponse.nonce,
@@ -277,7 +294,6 @@ export abstract class BatchSubmitter {
       err: any
     ) => Promise<boolean>
   ): Promise<ethers.TransactionReceipt> {
-    this.lastBatchSubmissionTimestamp = Date.now()
     this.logger.debug('Submitting transaction & waiting for receipt...')
 
     let receipt: ethers.TransactionReceipt
@@ -295,7 +311,7 @@ export abstract class BatchSubmitter {
       this.metrics.failedSubmissions.inc()
       if (err.reason) {
         this.logger.error(`Transaction invalid: ${err.reason}, aborting`, {
-          message: err.toString(),
+          message: err.message,
           stack: err.stack,
           code: err.code,
         })
@@ -303,14 +319,20 @@ export abstract class BatchSubmitter {
       }
 
       this.logger.error('Encountered error at submission, aborting', {
-        message: err.toString(),
+        message: err.message,
         stack: err.stack,
         code: err.code,
       })
       return
     }
 
-    this.logger.info('Received transaction receipt', { receipt })
+    // Update last submission timestamp when it's successful
+    this.lastBatchSubmissionTimestamp = Date.now()
+    this.logger.info('Received transaction receipt', {
+      txHash: receipt.hash,
+      blockNumber: receipt.blockNumber,
+      status: receipt.status,
+    })
     this.logger.info(successMessage)
     this.metrics.batchesSubmitted.inc()
     this.metrics.submissionGasUsed.observe(toNumber(receipt.gasUsed))

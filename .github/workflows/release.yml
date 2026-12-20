@@ -87,7 +87,8 @@ jobs:
       - name: Build dao image and push to ECR
         uses:  docker/build-push-action@ca052bb54ab0790a636c9b5f226502c73d547a25 # v5.4.0
         with:
-          file: ops/docker/Dockerfile.data-transport-layer
+          file: ops/docker/Dockerfile
+          target: dtl
           context: .
           push: true
           tags: ${{ env.REGISTRY }}/${{ env.IMAGE_DAO }}:${{ matrix.arch }}-${{ env.REVISION }}

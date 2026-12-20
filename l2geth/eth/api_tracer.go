@@ -280,9 +280,14 @@ func (api *PrivateDebugAPI) traceChain(ctx context.Context, start, end *types.Bl
 			// Send the block over to the concurrent tracers (if not in the fast-forward phase)
 			if number > origin {
 				txs := block.Transactions()
+				traceState := statedb.Copy()
+				if err := traceState.ApplyMetisBalanceReset(api.eth.blockchain.Config(), block.Number()); err != nil {
+					failed = err
+					break
+				}
 
 				select {
-				case tasks <- &blockTraceTask{statedb: statedb.Copy(), block: block, rootref: proot, results: make([]*txTraceResult, len(txs))}:
+				case tasks <- &blockTraceTask{statedb: traceState, block: block, rootref: proot, results: make([]*txTraceResult, len(txs))}:
 				case <-notifier.Closed():
 					return
 				}
@@ -445,15 +450,11 @@ func (api *PrivateDebugAPI) traceBlock(ctx context.Context, block *types.Block, 
 	if err := api.eth.engine.VerifyHeader(api.eth.blockchain, block.Header(), true); err != nil {
 		return nil, err
 	}
-	parent := api.eth.blockchain.GetBlock(block.ParentHash(), block.NumberU64()-1)
-	if parent == nil {
-		return nil, fmt.Errorf("parent %#x not found", block.ParentHash())
-	}
 	reexec := defaultTraceReexec
 	if config != nil && config.Reexec != nil {
 		reexec = *config.Reexec
 	}
-	statedb, err := api.computeStateDB(parent, reexec)
+	statedb, err := api.blockPreState(block, reexec)
 	if err != nil {
 		return nil, err
 	}
@@ -463,60 +464,24 @@ func (api *PrivateDebugAPI) traceBlock(ctx context.Context, block *types.Block, 
 
 		txs     = block.Transactions()
 		results = make([]*txTraceResult, len(txs))
-
-		pend = new(sync.WaitGroup)
-		jobs = make(chan *txTraceTask, len(txs))
 	)
-	threads := runtime.NumCPU()
-	if threads > len(txs) {
-		threads = len(txs)
-	}
-	for th := 0; th < threads; th++ {
-		pend.Add(1)
-		go func() {
-			defer pend.Done()
-
-			// Fetch and execute the next transaction trace tasks
-			for task := range jobs {
-				tx := txs[task.index]
-				msg, _ := tx.AsMessage(signer)
-				vmctx := core.NewEVMContext(msg, block.Header(), api.eth.blockchain, nil)
-
-				res, err := api.traceTx(ctx, msg, vmctx, task.statedb, config)
-				if err != nil {
-					results[task.index] = &txTraceResult{Error: err.Error(), TxHash: tx.Hash()}
-					continue
-				}
-				results[task.index] = &txTraceResult{Result: res, TxHash: tx.Hash()}
-			}
-		}()
-	}
 	// Feed the transactions into the tracers and return
-	var failed error
 	for i, tx := range txs {
-		// Send the trace task over for execution
-		jobs <- &txTraceTask{statedb: statedb.Copy(), index: i}
-
 		// Generate the next state snapshot fast without tracing
 		msg, _ := tx.AsMessage(signer)
 		vmctx := core.NewEVMContext(msg, block.Header(), api.eth.blockchain, nil)
 
-		vmenv := vm.NewEVM(vmctx, statedb, api.eth.blockchain.Config(), vm.Config{})
-		if _, _, _, err := core.ApplyMessage(vmenv, msg, new(core.GasPool).AddGas(msg.Gas())); err != nil {
-			failed = err
-			break
+		res, err := api.traceTx(ctx, msg, vmctx, statedb, config)
+		if err != nil {
+			results[i] = &txTraceResult{Error: err.Error(), TxHash: tx.Hash()}
+		} else {
+			results[i] = &txTraceResult{Result: res, TxHash: tx.Hash()}
 		}
 		// Finalize the state so any modifications are written to the trie
 		// Only delete empty objects if EIP158/161 (a.k.a Spurious Dragon) is in effect
-		statedb.Finalise(vmenv.ChainConfig().IsEIP158(block.Number()))
+		statedb.Finalise(api.eth.blockchain.Config().IsEIP158(block.Number()))
 	}
-	close(jobs)
-	pend.Wait()
 
-	// If execution failed in between, abort
-	if failed != nil {
-		return nil, failed
-	}
 	return results, nil
 }
 
@@ -534,15 +499,11 @@ func (api *PrivateDebugAPI) standardTraceBlockToFile(ctx context.Context, block 
 	if err := api.eth.engine.VerifyHeader(api.eth.blockchain, block.Header(), true); err != nil {
 		return nil, err
 	}
-	parent := api.eth.blockchain.GetBlock(block.ParentHash(), block.NumberU64()-1)
-	if parent == nil {
-		return nil, fmt.Errorf("parent %#x not found", block.ParentHash())
-	}
 	reexec := defaultTraceReexec
 	if config != nil && config.Reexec != nil {
 		reexec = *config.Reexec
 	}
-	statedb, err := api.computeStateDB(parent, reexec)
+	statedb, err := api.blockPreState(block, reexec)
 	if err != nil {
 		return nil, err
 	}
@@ -651,6 +612,22 @@ func containsTx(block *types.Block, hash common.Hash) bool {
 		}
 	}
 	return false
+}
+
+// blockPreState returns the state visible to the first transaction in block.
+func (api *PrivateDebugAPI) blockPreState(block *types.Block, reexec uint64) (*state.StateDB, error) {
+	parent := api.eth.blockchain.GetBlock(block.ParentHash(), block.NumberU64()-1)
+	if parent == nil {
+		return nil, fmt.Errorf("parent %#x not found", block.ParentHash())
+	}
+	statedb, err := api.computeStateDB(parent, reexec)
+	if err != nil {
+		return nil, err
+	}
+	if err := statedb.ApplyMetisBalanceReset(api.eth.blockchain.Config(), block.Number()); err != nil {
+		return nil, err
+	}
+	return statedb, nil
 }
 
 // computeStateDB retrieves the state database associated with a certain block.
@@ -787,6 +764,9 @@ func (api *PrivateDebugAPI) traceTx(ctx context.Context, message core.Message, v
 		if berlin := config.LogConfig.Overrides.BerlinBlock; berlin != nil {
 			chainConfig.BerlinBlock = berlin
 		}
+		if shanghai := config.LogConfig.Overrides.ShanghaiBlock; shanghai != nil {
+			chainConfig.ShanghaiBlock = shanghai
+		}
 	}
 
 	// Run the transaction with tracing enabled.
@@ -794,7 +774,7 @@ func (api *PrivateDebugAPI) traceTx(ctx context.Context, message core.Message, v
 
 	ret, gas, failed, err := core.ApplyMessage(vmenv, message, new(core.GasPool).AddGas(message.Gas()))
 	if err != nil {
-		return nil, fmt.Errorf("tracing failed: %v", err)
+		return nil, err
 	}
 	// Depending on the tracer type, format and return the output
 	switch tracer := tracer.(type) {
@@ -821,11 +801,7 @@ func (api *PrivateDebugAPI) computeTxEnv(blockHash common.Hash, txIndex int, ree
 	if block == nil {
 		return nil, vm.Context{}, nil, fmt.Errorf("block %#x not found", blockHash)
 	}
-	parent := api.eth.blockchain.GetBlock(block.ParentHash(), block.NumberU64()-1)
-	if parent == nil {
-		return nil, vm.Context{}, nil, fmt.Errorf("parent %#x not found", block.ParentHash())
-	}
-	statedb, err := api.computeStateDB(parent, reexec)
+	statedb, err := api.blockPreState(block, reexec)
 	if err != nil {
 		return nil, vm.Context{}, nil, err
 	}
