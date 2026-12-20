@@ -30,7 +30,6 @@
     "@types/prettier": "^2.2.3",
     "@typescript-eslint/eslint-plugin": "^4.26.0",
     "@typescript-eslint/parser": "^4.26.0",
-    "babel-eslint": "^10.1.0",
     "eslint": "^7.27.0",
     "eslint-config-prettier": "^8.3.0",
     "eslint-plugin-ban": "^1.5.2",
@@ -51,7 +50,7 @@
   "dependencies": {
     "@metis.io/minio": "^7.0.28",
     "chai": "^4.3.4",
-    "ethersv6": "npm:ethers@~6.13.4",
+    "ethersv6": "npm:ethers@^6.16.0",
     "lodash": "^4.17.21",
     "merkletreejs": "^0.2.32"
   }

@@ -1,21 +1,19 @@
 package rcfg
 
 import (
-	"fmt"
 	"math/big"
 	"os"
 	"strconv"
 
 	"github.com/MetisProtocol/mvm/l2geth/common"
+	"github.com/MetisProtocol/mvm/l2geth/log"
 )
 
 // UsingOVM is used to enable or disable functionality necessary for the OVM.
 var (
-	UsingOVM               bool
-	PeerHealthCheckSeconds int64
-	ChainID                uint64
-	DeSeqBlock             uint64
-	SeqValidHeight         uint64
+	UsingOVM       bool = true
+	DeSeqBlock     uint64
+	SeqValidHeight uint64
 )
 
 var (
@@ -47,8 +45,6 @@ var (
 )
 
 func init() {
-	UsingOVM = os.Getenv("USING_OVM") == "true"
-
 	deseqHeight := os.Getenv("DESEQBLOCK")
 	if deseqHeight == "" {
 		DeSeqBlock = ^uint64(0)
@@ -58,28 +54,6 @@ func init() {
 			panic(err)
 		}
 		DeSeqBlock = parsed
-	}
-
-	peerHealthCheck := os.Getenv("PEER_HEALTH_CHECK")
-	if peerHealthCheck == "" {
-		PeerHealthCheckSeconds = ^int64(0)
-	} else {
-		parsed, err := strconv.ParseInt(peerHealthCheck, 10, 64)
-		if err != nil {
-			panic(err)
-		}
-		PeerHealthCheckSeconds = parsed
-	}
-
-	envChainID := os.Getenv("CHAIN_ID")
-	if envChainID == "" {
-		ChainID = ^uint64(0)
-	} else {
-		parsed, err := strconv.ParseUint(envChainID, 0, 64)
-		if err != nil {
-			panic(err)
-		}
-		ChainID = parsed
 	}
 
 	envSvh := os.Getenv("SEQSET_VALID_HEIGHT")
@@ -95,10 +69,10 @@ func init() {
 
 	// for testing
 	if defSeqAddr := os.Getenv("SEQSET_FIRST_SEQUENCER"); defSeqAddr != "" {
-		if addr := common.HexToAddress(defSeqAddr); !addr.IsZero() {
+		if addr := common.HexToAddress(defSeqAddr); addr != (common.Address{}) {
 			DefaultSeqAdderss = addr
 		}
 	}
 
-	fmt.Println("rcfg UsingOVM ", UsingOVM, " envChainID ", envChainID, "envSeqValidHeight", envSvh, "defaultSeqAdderss", DefaultSeqAdderss.Hex())
+	log.Debug("rcfg", "envSeqValidHeight", envSvh, "defaultSeqAdderss", DefaultSeqAdderss.Hex())
 }

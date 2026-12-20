@@ -34,10 +34,10 @@ import (
 	"github.com/MetisProtocol/mvm/l2geth/core/rawdb"
 	"github.com/MetisProtocol/mvm/l2geth/core/types"
 	"github.com/MetisProtocol/mvm/l2geth/core/vm"
-	"github.com/MetisProtocol/mvm/l2geth/crypto"
 	"github.com/MetisProtocol/mvm/l2geth/params"
 	"github.com/MetisProtocol/mvm/l2geth/rlp"
 	"github.com/MetisProtocol/mvm/l2geth/tests"
+	"github.com/ethereum/go-ethereum/crypto"
 )
 
 // To generate a new callTracer test, copy paste the makeTest method below into
@@ -209,7 +209,7 @@ func TestCallTracer(t *testing.T) {
 		if !strings.HasPrefix(file.Name(), "call_tracer_") {
 			continue
 		}
-		file := file // capture range variable
+		// capture range variable
 		t.Run(camel(strings.TrimSuffix(strings.TrimPrefix(file.Name(), "call_tracer_"), ".json")), func(t *testing.T) {
 			t.Parallel()
 
@@ -224,6 +224,9 @@ func TestCallTracer(t *testing.T) {
 			}
 			// Configure a blockchain with the given prestate
 			tx := new(types.Transaction)
+			// These upstream fixtures contain plain Ethereum transactions without
+			// the Metis metadata envelope.
+			tx.SetL2Tx(1)
 			if err := rlp.DecodeBytes(common.FromHex(test.Input), tx); err != nil {
 				t.Fatalf("failed to parse testcase input: %v", err)
 			}
@@ -269,7 +272,7 @@ func TestCallTracer(t *testing.T) {
 			}
 
 			if !reflect.DeepEqual(ret, test.Result) {
-				t.Fatalf("trace mismatch: \nhave %+v\nwant %+v", ret, test.Result)
+				t.Fatalf("trace mismatch: \nhave %#v\nwant %#v", ret, test.Result)
 			}
 		})
 	}

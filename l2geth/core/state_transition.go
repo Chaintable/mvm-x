@@ -128,7 +128,6 @@ func IntrinsicGas(data []byte, contractCreation, isHomestead bool, isEIP2028 boo
 
 // NewStateTransition initialises and returns a new state transition object.
 func NewStateTransition(evm *vm.EVM, msg Message, gp *GasPool) *StateTransition {
-
 	var (
 		l1FeeInL2 uint64
 	)
@@ -192,7 +191,6 @@ func (st *StateTransition) useGas(amount uint64) error {
 }
 
 func (st *StateTransition) buyGas() error {
-
 	mgval := new(big.Int).Mul(new(big.Int).SetUint64(st.msg.Gas()), st.gasPrice)
 	if rcfg.UsingOVM {
 		// Only charge the L1 fee for QueueOrigin sequencer transactions
@@ -310,7 +308,7 @@ func (st *StateTransition) TransitionDbWithBlockNumber(blockNumber uint64) (ret 
 			log.Debug("zero address with value called. skipping vm execution")
 		} else {
 			// NOTE: andromeda peer & replica
-			if rcfg.ChainID == 1088 && (blockNumber == 3247675 || blockNumber == 3247681) {
+			if st.evm.ChainConfig().IsMetisMainnet() && (blockNumber == 3247675 || blockNumber == 3247681) {
 				_ = st.useGas(100000)
 			}
 			// log.Debug("getting in vm", "gas", st.gas, "value", st.value, "sender", msg.From(), "gasprice", st.gasPrice)

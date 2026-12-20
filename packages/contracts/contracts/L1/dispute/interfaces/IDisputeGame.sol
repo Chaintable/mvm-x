@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.0;
 
-import {IInitializable} from "./IInitializable.sol";
+import { IInitializable } from "./IInitializable.sol";
 
-import "contracts/L1/dispute/lib/Types.sol";
+import "../lib/Types.sol";
 
 /// @title IDisputeGame
 /// @notice The generic interface for a DisputeGame contract.
@@ -70,5 +70,8 @@ interface IDisputeGame is IInitializable {
     /// @return gameType_ The type of proof system being used.
     /// @return rootClaim_ The root claim of the DisputeGame.
     /// @return extraData_ Any extra data supplied to the dispute game contract by the creator.
-    function gameData() external view returns (GameType gameType_, Claim rootClaim_, bytes memory extraData_);
+    function gameData()
+        external
+        view
+        returns (GameType gameType_, Claim rootClaim_, bytes memory extraData_);
 }

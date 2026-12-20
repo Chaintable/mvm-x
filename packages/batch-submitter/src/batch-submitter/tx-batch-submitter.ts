@@ -1,15 +1,17 @@
 /* External Imports */
+import { getContractDefinition } from '@metis.io/contracts'
 import { Promise as bPromise } from 'bluebird'
 import {
   Contract,
   ethers,
+  isAddress,
   JsonRpcProvider,
   Signer,
   toNumber,
   TransactionReceipt,
 } from 'ethersv6'
-import { getContractDefinition } from '@metis.io/contracts'
 
+import { Logger, Metrics } from '@eth-optimism/common-ts'
 import {
   Batch,
   BatchElement,
@@ -22,7 +24,6 @@ import {
   RollupInfo,
   toHexString,
 } from '@metis.io/core-utils'
-import { Logger, Metrics } from '@eth-optimism/common-ts'
 
 /* Internal Imports */
 import {
@@ -32,8 +33,8 @@ import {
 } from '../transaction-chain-contract'
 
 import { BatchSubmitter, BlockRange, TransactionBatchSubmitterInbox } from '.'
-import { MpcClient, sequencerSetABI, TransactionSubmitter } from '../utils'
 import { InboxStorage } from '../storage'
+import { MpcClient, sequencerSetABI, TransactionSubmitter } from '../utils'
 
 export interface AutoFixBatchOptions {
   fixDoublePlayedDeposits: boolean
@@ -45,7 +46,6 @@ export class TransactionBatchSubmitter extends BatchSubmitter {
   protected chainContract: Contract
   protected mvmCtcContract: Contract
   protected seqsetContract: Contract
-  protected l2ChainId: number
   protected syncing: boolean
   private autoFixBatchOptions: AutoFixBatchOptions
   private validateBatch: boolean
@@ -163,6 +163,10 @@ export class TransactionBatchSubmitter extends BatchSubmitter {
   /*****************************
    * Batch Submitter Overrides *
    ****************************/
+
+  public _submitType(): string {
+    return 'tx'
+  }
 
   public async _updateChainInfo(): Promise<void> {
     const info: RollupInfo = await this._getRollupInfo()
@@ -297,10 +301,7 @@ export class TransactionBatchSubmitter extends BatchSubmitter {
     )
     const localInboxRecord = await this.inboxStorage.getLatestConfirmedTx()
     const useBatchInbox =
-      this.inboxAddress &&
-      this.inboxAddress.length === 42 &&
-      this.inboxAddress.startsWith('0x') &&
-      batchIndexStart <= batchIndexCtcNext
+      isAddress(this.inboxAddress) && batchIndexStart <= batchIndexCtcNext
     // read next batch index from local storage and inbox tx hash
     let batchIndexNext = batchIndexCtcNext
     if (localInboxRecord) {
@@ -385,7 +386,7 @@ export class TransactionBatchSubmitter extends BatchSubmitter {
     this.logger.info('Retrieved end block number from L2 sequencer', {
       startBlock,
       endBlock,
-      l2chainId: this.l2ChainId,
+      l2chainId: this.l2ChainId.toString(),
     })
 
     if (startBlock >= endBlock) {
@@ -411,31 +412,13 @@ export class TransactionBatchSubmitter extends BatchSubmitter {
     useInbox?: boolean,
     nextBatchIndex?: number
   ): Promise<TransactionReceipt> {
-    // Do not submit batch if gas price above threshold
-    const gasPriceInGwei = parseInt(
-      ethers.formatUnits(
-        (await this.signer.provider.getFeeData()).gasPrice,
-        'gwei'
-      ),
-      10
-    )
-    if (gasPriceInGwei > this.gasThresholdInGwei) {
-      this.logger.warn(
-        'Gas price is higher than gas price threshold; aborting batch submission',
-        {
-          gasPriceInGwei,
-          gasThresholdInGwei: this.gasThresholdInGwei,
-        }
-      )
-      return
-    }
-
     if (useInbox) {
-      this.logger.debug('Will submit batch to inbox address', {
+      this.logger.info('Submit batch to inbox address', {
         startBlock,
         endBlock,
         nextBatchIndex,
       })
+      this.inboxSubmitter.initChainId(this.l1ChainId, this.l2ChainId)
       return this.inboxSubmitter.submitBatchToInbox(
         this.fpUpgraded,
         startBlock,
@@ -513,7 +496,7 @@ export class TransactionBatchSubmitter extends BatchSubmitter {
     }
     this.metrics.numTxPerBatch.observe(endBlock - startBlock)
     const l1tipHeight = await this.signer.provider.getBlockNumber()
-    this.logger.debug('Submitting batch.', {
+    this.logger.debug('Submitting tx batch.', {
       calldata: batchParams,
       l1tipHeight,
     })
@@ -573,7 +556,7 @@ export class TransactionBatchSubmitter extends BatchSubmitter {
         this.l2ChainId = await this._getL2ChainId()
       }
       if (this.minioConfig) {
-        this.minioConfig.l2ChainId = this.l2ChainId
+        this.minioConfig.l2ChainId = Number(this.l2ChainId)
       }
 
       this.encodeSequencerBatchOptions = {
@@ -598,7 +581,7 @@ export class TransactionBatchSubmitter extends BatchSubmitter {
     //     this.encodeSequencerBatchOptions
     //   )
     // unsigned tx
-    const tx: ethers.TransactionRequest = {
+    const tx: ethers.TransactionLike = {
       to: this.useMinio
         ? await this.mvmCtcContract.getAddress()
         : await this.chainContract.getAddress(),
@@ -627,16 +610,13 @@ export class TransactionBatchSubmitter extends BatchSubmitter {
         data: tx.data,
       })
       tx.value = ethers.parseEther('0')
-      tx.chainId = (await this.signer.provider.getNetwork()).chainId
-      // mpc model can use ynatm
-      // tx.gasPrice = gasPrice
-      // mpcInfo.mpc_id
+      tx.chainId = this.l1ChainId
+      tx.gasPrice = (await this.signer.provider.getFeeData()).gasPrice
 
       const submitSignedTransaction = (): Promise<TransactionReceipt> => {
         return this.transactionSubmitter.submitSignedTransaction(
           tx,
-          async (gasPrice) => {
-            tx.gasPrice = gasPrice
+          async () => {
             return mpcClient.signTx(tx, mpcInfo.mpc_id, this.mpcSignTimeout)
           },
           this._makeHooks('appendSequencerBatch')
@@ -1194,7 +1174,7 @@ export class TransactionBatchSubmitter extends BatchSubmitter {
     }
 
     return {
-      chainId: this.l2ChainId,
+      chainId: Number(this.l2ChainId),
       shouldStartAtElement: shouldStartAtIndex - this.blockOffset,
       totalElementsToAppend,
       contexts,

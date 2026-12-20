@@ -1,5 +1,4 @@
 /* Imports: External */
-import { Block, ethers, toNumber, TransactionResponse } from 'ethersv6'
 import {
   fromHexString,
   L2Transaction,
@@ -10,8 +9,10 @@ import {
   toHexString,
   zlibDecompress,
 } from '@metis.io/core-utils'
+import { Block, ethers, toNumber, TransactionResponse } from 'ethersv6'
 
 /* Imports: Internal */
+import { fetchBatches } from '../../../da/blob'
 import {
   BlockEntry,
   DecodedSequencerBatchTransaction,
@@ -22,9 +23,7 @@ import {
   TransactionEntry,
 } from '../../../types'
 import { parseSignatureVParam, SEQUENCER_GAS_LIMIT } from '../../../utils'
-import { BlobDataExpiredError, MissingElementError } from './errors'
-import { fetchBatches } from '../../../da/blob'
-import { toHex } from 'hardhat/internal/util/bigint'
+import { MissingElementError } from './errors'
 
 export const handleEventsSequencerBatchInbox: EventHandlerSetAny<
   SequencerBatchAppendedExtraData,
@@ -80,8 +79,7 @@ export const handleEventsSequencerBatchInbox: EventHandlerSetAny<
         : 0,
     }
   },
-  parseEvent: async (event, extraData, l2ChainId, options) => {
-    const l1Client = new ethers.JsonRpcProvider(options.l1RpcProvider)
+  parseEvent: async (event, extraData, l2ChainId, l1ChainId, options) => {
     const blockEntries: BlockEntry[] = []
 
     // [1: DA type] [1: compress type] [32: batch index] [32: L2 start] [4: total blocks, max 65535] [<DATA> { [3: txs count] [5 block timestamp = l1 timestamp of txs] [32 l1BlockNumber of txs, get it from tx0] [1: TX type 0-sequencer 1-enqueue] [3 tx data length] [raw tx data] [3 sign length *sequencerTx*] [sign data] [20 l1Origin *enqueue*] [32 queueIndex *enqueue*].. } ...]
@@ -98,7 +96,7 @@ export const handleEventsSequencerBatchInbox: EventHandlerSetAny<
     const da = toNumber(calldata.subarray(0, 1))
     const compressType = toNumber(calldata.subarray(1, 2))
     let contextData = calldata.subarray(70)
-    let channels = []
+    const channels = []
     // da first
     if (da === 1) {
       const storageObject = remove0x(toHexString(contextData))
@@ -140,44 +138,25 @@ export const handleEventsSequencerBatchInbox: EventHandlerSetAny<
       }
 
       // fetch blobs from cl
-      const l1ChainId = (await l1Client.getNetwork()).chainId
       const blobTxHashes = []
       for (let i = 0; i < contextData.length; i += 32) {
         blobTxHashes.push(ethers.hexlify(contextData.subarray(i, i + 32)))
       }
 
-      try {
-        channels = channels.concat(
-          await fetchBatches({
-            blobTxHashes,
-            chainId: toNumber(l1ChainId),
-            batchInbox: options.batchInboxAddress,
-            batchSenders:
-              extraData.context && extraData.context.inboxBlobSenderAddress
-                ? [extraData.context.inboxBlobSenderAddress.toLowerCase()]
-                : [],
-            concurrentRequests: 0,
-            l1Rpc: options.l1RpcProvider,
-            l1Beacon: options.l1BeaconProvider,
-            l2ChainId: options.l2ChainId,
-          })
-        )
-      } catch (e) {
-        if (e instanceof BlobDataExpiredError) {
-          // if blob data has already expired, we must recover from a snapshot
-          console.error(
-            `Blob data has already expired, please recover from a most recent snapshot, error: ${e}`
-          )
-          process.exit(1)
-        }
-        throw e
-      }
-
-      for (const channel of channels) {
-        if (channel.invalidBatches || channel.invalidFrames) {
-          throw new Error(`Invalid batches found: ${channel.id}`)
-        }
-      }
+      const result = await fetchBatches({
+        blobTxHashes,
+        chainId: toNumber(l1ChainId),
+        l2ChainId: options.l2ChainId,
+        batchInbox: options.batchInboxAddress,
+        batchSenders:
+          extraData.context && extraData.context.inboxBlobSenderAddress
+            ? [extraData.context.inboxBlobSenderAddress.toLowerCase()]
+            : [],
+        concurrentRequests: 0,
+        l1RpcProvider: options.l1RpcProvider,
+        l1BeaconProvider: options.l1BeaconProvider,
+      })
+      channels.push(...result)
     }
     if (compressType === 11) {
       contextData = await zlibDecompress(contextData)
@@ -343,7 +322,7 @@ export const handleEventsSequencerBatchInbox: EventHandlerSetAny<
                     origin: isSequencerTx ? ethers.ZeroAddress : tx.l1TxOrigin,
                     data: isSequencerTx ? tx.rawTransaction : tx.data,
                     queueOrigin: isSequencerTx ? 'sequencer' : 'l1',
-                    value: isSequencerTx ? toHex(tx.value) : '0x0',
+                    value: isSequencerTx ? '0x' + tx.value.toString(16) : '0x0',
                     queueIndex: isSequencerTx ? null : tx.nonce,
                     decoded: isSequencerTx
                       ? decodeSequencerBatchTransaction(
@@ -442,7 +421,7 @@ const decodeSequencerBatchTransaction = (
     nonce: decodedTx.nonce.toString(),
     gasPrice: decodedTx.gasPrice.toString(),
     gasLimit: decodedTx.gasLimit.toString(),
-    value: toHex(decodedTx.value),
+    value: '0x' + decodedTx.value.toString(16),
     target: decodedTx.to ? toHexString(decodedTx.to) : null,
     data: toHexString(decodedTx.data),
     sig: {

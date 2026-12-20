@@ -46,6 +46,7 @@ type RollupAdapter interface {
 	SetPreRespan(oldAddress common.Address, newAddress common.Address, number uint64) error
 	IsPreRespanSequencer(seqAddress string, number uint64) bool
 	IsNotNextRespanSequencer(seqAddress string, number uint64) bool
+	CacheRespanStart(start *big.Int)
 	RemoveCachedSeqEpoch()
 }
 
@@ -65,7 +66,7 @@ type PreRespan struct {
 	RespanStartBlock uint64
 }
 
-// SeqAdapter is an adpater used by sequencer based RollupClient
+// SeqAdapter is an adapter used by sequencer based RollupClient
 type SeqAdapter struct {
 	// posClient  // connnect to pos layer
 	// l2client // connect to l2geth client
@@ -417,6 +418,13 @@ func (s *SeqAdapter) GetTxSequencer(tx *types.Transaction, expectIndex uint64) (
 	return address, err
 }
 
+// CacheRespanStart records a verified recommit for the next epoch lookup.
+func (s *SeqAdapter) CacheRespanStart(start *big.Int) {
+	s.cachedSeqMux.Lock()
+	defer s.cachedSeqMux.Unlock()
+	s.cachedSeqEpoch.RespanArr = s.insertRespanNumber(s.cachedSeqEpoch.RespanArr, start)
+}
+
 func (s *SeqAdapter) RemoveCachedSeqEpoch() {
 	s.cachedSeqMux.Lock()
 	defer s.cachedSeqMux.Unlock()
@@ -444,5 +452,4 @@ func (s *SeqAdapter) CheckPosLayerSynced() (bool, error) {
 	//fmt.Println(string(body))
 
 	return strconv.ParseBool(string(body))
-
 }

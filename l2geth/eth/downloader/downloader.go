@@ -159,6 +159,7 @@ type Downloader struct {
 	chainInsertHook  func([]*fetchResult)  // Method to call upon inserting a chain of blocks (possibly in multiple invocations)
 
 	// Metis
+	validateFastSyncBlock  func(*types.Block) error
 	blocksInsertedHook     func(types.Blocks)
 	blocksBeforeInsertHook func(types.Blocks) error // Method to call upon before insert a chain of blocks (possibly return error)
 }
@@ -250,6 +251,12 @@ func New(checkpoint uint64, stateDb ethdb.Database, stateBloom *trie.SyncBloom, 
 	go dl.qosTuner()
 	go dl.stateFetcher()
 	return dl
+}
+
+// SetFastSyncBlockValidator configures validation before receipt imports,
+// including the pivot block. Call it before starting synchronization.
+func (d *Downloader) SetFastSyncBlockValidator(validate func(*types.Block) error) {
+	d.validateFastSyncBlock = validate
 }
 
 // Progress retrieves the synchronisation boundaries, specifically the origin
@@ -537,7 +544,7 @@ func (d *Downloader) spawnSync(fetchers []func() error) error {
 	errc := make(chan error, len(fetchers))
 	d.cancelWg.Add(len(fetchers))
 	for _, fn := range fetchers {
-		fn := fn
+
 		go func() { defer d.cancelWg.Done(); errc <- fn() }()
 	}
 	// Wait for the first error, then terminate the others.
@@ -1195,7 +1202,6 @@ func (d *Downloader) fetchParts(deliveryCh chan dataPack, deliver func(dataPack)
 	expire func() map[string]int, pending func() int, inFlight func() bool, throttle func() bool, reserve func(*peerConnection, int) (*fetchRequest, bool, error),
 	fetchHook func([]*types.Header), fetch func(*peerConnection, *fetchRequest) error, cancel func(*fetchRequest), capacity func(*peerConnection) int,
 	idle func() ([]*peerConnection, int), setIdle func(*peerConnection, int), kind string) error {
-
 	// Create a ticker to detect expired retrieval tasks
 	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
@@ -1721,6 +1727,11 @@ func (d *Downloader) commitFastSyncData(results []*fetchResult, stateSync *state
 	receipts := make([]types.Receipts, len(results))
 	for i, result := range results {
 		blocks[i] = types.NewBlockWithHeader(result.Header).WithBody(result.Transactions, result.Uncles)
+		if d.validateFastSyncBlock != nil {
+			if err := d.validateFastSyncBlock(blocks[i]); err != nil {
+				return err
+			}
+		}
 		receipts[i] = result.Receipts
 	}
 	if index, err := d.blockchain.InsertReceiptChain(blocks, receipts, d.ancientLimit); err != nil {
@@ -1734,6 +1745,11 @@ func (d *Downloader) commitPivotBlock(result *fetchResult) error {
 	block := types.NewBlockWithHeader(result.Header).WithBody(result.Transactions, result.Uncles)
 	log.Debug("Committing fast sync pivot as new head", "number", block.Number(), "hash", block.Hash())
 
+	if d.validateFastSyncBlock != nil {
+		if err := d.validateFastSyncBlock(block); err != nil {
+			return err
+		}
+	}
 	// Commit the pivot block as the new head, will require full sync from here on
 	if _, err := d.blockchain.InsertReceiptChain([]*types.Block{block}, []types.Receipts{result.Receipts}, d.ancientLimit); err != nil {
 		return err

@@ -19,12 +19,54 @@ package forkid
 import (
 	"bytes"
 	"math"
+	"math/big"
 	"testing"
 
 	"github.com/MetisProtocol/mvm/l2geth/common"
 	"github.com/MetisProtocol/mvm/l2geth/params"
 	"github.com/MetisProtocol/mvm/l2geth/rlp"
 )
+
+func TestMetisBalanceResetForkID(t *testing.T) {
+	const fork = 23_552_355
+	cfg := &params.ChainConfig{ChainID: big.NewInt(1088)}
+	genesis := common.Hash{1}
+	unscheduled := newID(&params.ChainConfig{}, genesis, 0)
+	before, at := newID(cfg, genesis, fork-1), newID(cfg, genesis, fork)
+	if before.Hash != unscheduled.Hash || before.Next != fork || at.Hash == before.Hash || at.Next != 0 {
+		t.Fatalf("unexpected fork IDs before %v, at %v", before, at)
+	}
+	cfg.ChainID = params.MetisSepoliaChainID
+	if got := newID(cfg, genesis, fork); got != unscheduled {
+		t.Fatalf("mainnet reset changed Sepolia fork ID to %v", got)
+	}
+}
+
+func TestMetisBalanceResetForkFilter(t *testing.T) {
+	const fork = 23_552_355
+	cfg := &params.ChainConfig{ChainID: params.MetisMainnetChainID}
+	genesis := common.Hash{1}
+	// An old peer has the pre-fork checksum but does not announce the reset.
+	legacy := ID{Hash: newID(cfg, genesis, fork-1).Hash}
+	var head uint64
+	filter := newFilter(cfg, genesis, func() uint64 { return head })
+	for _, tc := range []struct {
+		head       uint64
+		wantLegacy error
+	}{
+		{fork - 1, nil},
+		{fork, ErrRemoteStale},
+		{fork + 1, ErrRemoteStale},
+	} {
+		head = tc.head
+		if err := filter(newID(cfg, genesis, head-1)); err != nil {
+			t.Errorf("head %d: rejected upgraded peer one block behind: %v", head, err)
+		}
+		if err := filter(legacy); err != tc.wantLegacy {
+			t.Errorf("head %d: legacy peer got %v, want %v", head, err, tc.wantLegacy)
+		}
+	}
+}
 
 // TestCreation tests that different genesis and fork rule combinations result in
 // the correct fork ID.
