@@ -4,7 +4,7 @@ go 1.26.0
 
 require (
 	github.com/Azure/azure-storage-blob-go v0.7.0
-	github.com/Chaintable/pipeline v0.0.64-0.20261220100507-131bacc6bb57
+	github.com/Chaintable/pipeline v0.0.63-metis-v0.3.13-ct.1
 	github.com/VictoriaMetrics/fastcache v1.13.0
 	github.com/aristanetworks/goarista v0.0.0-20170210015632-ea17b1a17847
 	github.com/cespare/cp v0.1.0

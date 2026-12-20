@@ -34,8 +34,8 @@ github.com/Azure/go-autorest/tracing v0.6.0 h1:TYi4+3m5t6K48TGI9AUdb+IzbnSxvnvUM
 github.com/Azure/go-autorest/tracing v0.6.0/go.mod h1:+vhtPC754Xsa23ID7GlGsrdKBpUA79WCAKPPZVC2DeU=
 github.com/BurntSushi/toml v0.3.1/go.mod h1:xHWCNGjB5oqiDr8zfno3MHue2Ht5sIBksp03qcyfWMU=
 github.com/BurntSushi/xgb v0.0.0-20160522181843-27f122750802/go.mod h1:IVnqGOEym/WlBOVXweHU+Q+/VP0lqqI8lqeDx9IjBqo=
-github.com/Chaintable/pipeline v0.0.64-0.20261220100507-131bacc6bb57 h1:OG1COD4WPJKkkgbREMRJ+qKHTCmlv9pdRW7vuzLGlU0=
-github.com/Chaintable/pipeline v0.0.64-0.20261220100507-131bacc6bb57/go.mod h1:YXd6AF6nGBYN5ZWxb9873eauZ1+dF2YZce7Mqj6YeGQ=
+github.com/Chaintable/pipeline v0.0.63-metis-v0.3.13-ct.1 h1:YvmDSp0UWiKHeRF5qO98umDUWVw4a8FC/PawsssimvM=
+github.com/Chaintable/pipeline v0.0.63-metis-v0.3.13-ct.1/go.mod h1:YXd6AF6nGBYN5ZWxb9873eauZ1+dF2YZce7Mqj6YeGQ=
 github.com/DATA-DOG/go-sqlmock v1.3.3/go.mod h1:f/Ixk793poVmq4qj/V1dPUg2JEAKC73Q5eFN3EC/SaM=
 github.com/Knetic/govaluate v3.0.1-0.20171022003610-9aa49832a739+incompatible/go.mod h1:r7JcOSlj0wfOMncg0iLm8Leh48TZaKVeNIfJntJ2wa0=
 github.com/Masterminds/semver/v3 v3.5.0 h1:kQceYJfbupGfZOKZQg0kou0DgAKhzDg2NZPAwZ/2OOE=
